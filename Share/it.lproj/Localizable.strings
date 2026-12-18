@@ -1,0 +1,14 @@
+/* (Build 5) The share extension "Add to Briglia". */
+"Add to Briglia" = "Aggiungi a Briglia";
+"Cancel" = "Annulla";
+"Done" = "Fine";
+"Briglia is not connected to a computer yet. Open Briglia and connect it first." = "Briglia non è ancora collegato a un computer. Apri Briglia e collegalo prima.";
+"Add to which assistant?" = "A quale assistente aggiungerlo?";
+"Adding…" = "Aggiunta in corso…";
+"Added to Briglia — open Briglia to send." = "Aggiunto a Briglia: apri Briglia per inviarlo.";
+"Only 10 files can go in one message: the rest was not added." = "In un messaggio possono andare al massimo 10 file: il resto non è stato aggiunto.";
+"A file larger than 50 MB, or one that could not be read, was not added." = "Un file più grande di 50 MB, o che non è stato possibile leggere, non è stato aggiunto.";
+"Nothing could be added: a file is larger than 50 MB or could not be read." = "Non è stato possibile aggiungere nulla: un file supera i 50 MB o non è stato possibile leggerlo.";
+"There is nothing here that Briglia can add." = "Qui non c'è nulla che Briglia possa aggiungere.";
+"Briglia could not keep what you shared. Try again." = "Briglia non è riuscito a conservare ciò che hai condiviso. Riprova.";
+"The shared text was too long: only its beginning was added." = "Il testo condiviso era troppo lungo: ne è stato aggiunto solo l'inizio.";

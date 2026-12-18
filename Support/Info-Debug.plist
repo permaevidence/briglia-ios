@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (Push slice) the Worker of plan §7.2 and Apple's environment of
+	     this configuration, from build settings (project.yml):
+	     BRIGLIA_PUSH_SERVICE (empty: no push service, the default) and
+	     BRIGLIA_PUSH_ENVIRONMENT (sandbox in Debug, production in Release).
+	     Read by PushService.from (Briglia/Link/PushEnrollment.swift). -->
+	<key>BrigliaPushService</key>
+	<string>$(BRIGLIA_PUSH_SERVICE)</string>
+	<key>BrigliaPushEnvironment</key>
+	<string>$(BRIGLIA_PUSH_ENVIRONMENT)</string>
+	<!-- As Support/Info.plist (the Debug configuration reads this file
+	     instead): woken by a background push for the Worker's nonce. -->
+	<!-- (Build 5) "Open in Briglia": any document from Files, Mail and other apps; the app gets a copy
+	     (not opened in place) and puts it into the composer (ShareIntake.open). -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.content</string>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
+	<!-- Debug builds only: plain ws:// to the fake relay on this Mac's
+	     loopback interface (the simulator shares it). Release builds have
+	     no exception and dial wss:// only (Briglia/Link/RelaySockets.swift). -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

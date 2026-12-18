@@ -1,0 +1,4 @@
+/* Why the app asks for the camera and the microphone. */
+"NSCameraUsageDescription" = "Briglia usa la fotocamera per leggere il codice di abbinamento mostrato sul computer.";
+"NSMicrophoneUsageDescription" = "Briglia usa il microfono per registrare note vocali per il tuo assistente.";
+"NSPhotoLibraryAddUsageDescription" = "Briglia salva nella libreria foto solo le foto e i video che scegli di salvare.";

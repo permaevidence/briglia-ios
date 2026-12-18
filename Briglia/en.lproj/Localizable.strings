@@ -1,0 +1,73 @@
+"Show earlier messages" = "Show earlier messages";
+/* Demo conversation. Every other English string is its own key. */
+"sample.backup" = "Yes. It finished at 02:14 and took 11 minutes.\n\n- **Photos**: 48,210 files, nothing new\n- **Documents**: 37 new or changed\n- **Mail archive**: skipped, the disk was busy\n\nI'll retry the mail archive tonight at 02:00.";
+"sample.reminder" = "Call the accountant about the third-quarter filing. The number is in your contacts under **Studio Bianchi**.";
+"sample.build.before" = "The build failed because of one line in `package.json`. The version of `sharp` it asked for no longer exists.";
+"sample.build.after" = "I changed that line and ran the build again. It passes now. Nothing is deployed yet.";
+"sample.letter" = "It's from the water company. They want a meter reading by **28 November**, and you can send it at [acquaservizi.example/lettura](https://acquaservizi.example/lettura).\n\nI filled in the form with your customer number, and set a reminder for the 25th.";
+"sample.quotes" = "**Fronius is the best of the three.**\n\n1. **Fronius**, €1,840: 10-year warranty, and it handles the shade on your east roof best.\n2. **Huawei**, €1,590: cheapest, but the warranty is 5 years unless you pay €210 more.\n3. **SunTech**, €1,720: no monitoring app, and the installer is 90 km away.\n\nOver ten years Fronius comes out about €300 ahead of Huawei.";
+
+/* Stop confirmation (Status). Matches what /stop does in the CLI (plan §3.8, checked at 82feeeb): it must not promise more. */
+"stop.confirm.message" = "This stops the task in progress and the work Briglia started in the background, including long-running commands. Finished steps are kept. Memory upkeep already under way finishes on its own. %@ won't pick the task up again unless you ask.";
+
+/* Reasons the computer gives when a provider could not be added. */
+"provider.fail.key" = "%@ did not accept this key. Check that you copied all of it and that it is still active.";
+"provider.fail.server" = "Your computer could not reach that address. Check that it starts with http:// or https:// and that the server is running.";
+
+/* Restart and Update confirmations (Settings › Advanced, Status). */
+"restart.confirm.message" = "%@ starts again on your computer and is back in a moment.";
+"update.confirm.message" = "Your computer installs the latest Briglia and %@ starts again with it.";
+
+/* (Push slice) the push Worker's alert (its title-loc-key and loc-key): shown in the phone's language. */
+"push.title" = "Briglia";
+"push.newMessage" = "New message";
+
+/* Updates on the paired computer */
+"Briglia %@" = "Briglia %@";
+"Briglia for Mac %@" = "Briglia for Mac %@";
+"Updates are installed from your default assistant." = "Updates are installed from your default assistant.";
+"Checking for an update…" = "Checking for an update…";
+"Will finish when %@ is free." = "Will finish when %@ is free.";
+"Waiting for Briglia for Mac on the computer." = "Waiting for Briglia for Mac on the computer.";
+"Updating Briglia…" = "Updating Briglia…";
+"Installing. This can't be cancelled now." = "Installing. This can't be cancelled now.";
+"A new version of Briglia is ready." = "A new version of Briglia is ready.";
+"It includes security fixes." = "It includes security fixes.";
+"Update Briglia" = "Update Briglia";
+"Update Briglia?" = "Update Briglia?";
+"update.confirm.install" = "Update";
+"Updates Briglia and Briglia for Mac on your computer." = "Updates Briglia and Briglia for Mac on your computer.";
+"Updates Briglia on your computer." = "Updates Briglia on your computer.";
+"Updates Briglia on your computer. Briglia for Mac will need to be updated on the computer." = "Updates Briglia on your computer. Briglia for Mac will need to be updated on the computer.";
+"Cancel the update?" = "Cancel the update?";
+"Cancel update" = "Cancel update";
+"Keep" = "Keep";
+"Couldn't check for updates." = "Couldn't check for updates.";
+"No update check yet." = "No update check yet.";
+"Update checks are off." = "Update checks are off.";
+"Briglia is up to date." = "Briglia is up to date.";
+"Briglia was updated." = "Briglia was updated.";
+"Briglia was updated to %@." = "Briglia was updated to %@.";
+"Briglia's engine was updated, but Briglia for Mac couldn't be." = "Briglia's engine was updated, but Briglia for Mac couldn't be.";
+"Couldn't update Briglia. Your current version keeps working." = "Couldn't update Briglia. Your current version keeps working.";
+"Your computer couldn't reach the update server." = "Your computer couldn't reach the update server.";
+"There is no version for this computer yet." = "There is no version for this computer yet.";
+"Briglia couldn't write its own files on the computer." = "Briglia couldn't write its own files on the computer.";
+"This version of the engine needs a newer Briglia for Mac." = "This version of the engine needs a newer Briglia for Mac.";
+"The update didn't pass Briglia's checks, so nothing was installed." = "The update didn't pass Briglia's checks, so nothing was installed.";
+"Briglia couldn't confirm the result. Look at Briglia on the computer." = "Briglia couldn't confirm the result. Look at Briglia on the computer.";
+"Briglia is running in Terminal. Update it there with /upgrade." = "Briglia is running in Terminal. Update it there with /upgrade.";
+"Briglia for Mac stopped answering, so it wasn't updated." = "Briglia for Mac stopped answering, so it wasn't updated.";
+"The update was cancelled." = "The update was cancelled.";
+"This phone's connection changed, so the update stopped." = "This phone's connection changed, so the update stopped.";
+"The update was stopped because Briglia's data was erased." = "The update was stopped because Briglia's data was erased.";
+"Briglia's update changed. Look again." = "Briglia's update changed. Look again.";
+"An update was already running. Briglia for Mac will be offered again after it." = "An update was already running. Briglia for Mac will be offered again after it.";
+"Your computer saved the request but couldn't confirm it yet. Look again in a moment." = "Your computer saved the request but couldn't confirm it yet. Look again in a moment.";
+"Your computer no longer knows this update." = "Your computer no longer knows this update.";
+"Your computer couldn't read its update records. Look at Briglia on the computer." = "Your computer couldn't read its update records. Look at Briglia on the computer.";
+"Briglia is updating, try again in a moment." = "Briglia is updating, try again in a moment.";
+"Look again" = "Look again";
+"Try again" = "Try again";
+"Cancel" = "Cancel";
+"Look for an update" = "Look for an update";

@@ -1,0 +1,4 @@
+/* Why the app asks for the camera and the microphone. */
+"NSCameraUsageDescription" = "Briglia uses the camera to scan the pairing code shown on your computer.";
+"NSMicrophoneUsageDescription" = "Briglia uses the microphone to record voice notes for your assistant.";
+"NSPhotoLibraryAddUsageDescription" = "Briglia saves to your photo library only the photos and videos you choose to save.";

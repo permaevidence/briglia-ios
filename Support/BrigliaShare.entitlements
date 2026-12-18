@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (Build 5) the share extension: the App Group shared with the app (SharedStaging). Nothing else. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.permaevidence.briglia</string>
+	</array>
+</dict>
+</plist>

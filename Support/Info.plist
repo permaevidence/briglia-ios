@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (Push slice) the Worker of plan §7.2 and Apple's environment of
+	     this configuration, from build settings (project.yml):
+	     BRIGLIA_PUSH_SERVICE (empty: no push service, the default) and
+	     BRIGLIA_PUSH_ENVIRONMENT (sandbox in Debug, production in Release).
+	     Read by PushService.from (Briglia/Link/PushEnrollment.swift). -->
+	<key>BrigliaPushService</key>
+	<string>$(BRIGLIA_PUSH_SERVICE)</string>
+	<key>BrigliaPushEnvironment</key>
+	<string>$(BRIGLIA_PUSH_ENVIRONMENT)</string>
+	<!-- Every configuration (merged into the generated Info.plist). The app
+	     is woken by a background push only for the push Worker's
+	     registration nonce (plan §7.2): the content-free alert pushes of
+	     plan §7.1 do not need it. -->
+	<!-- (Build 5) "Open in Briglia": any document from Files, Mail and other apps; the app gets a copy
+	     (not opened in place) and puts it into the composer (ShareIntake.open). -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.content</string>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
+</dict>
+</plist>

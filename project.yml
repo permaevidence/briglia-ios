@@ -1,0 +1,209 @@
+name: Briglia
+options:
+  bundleIdPrefix: com.permaevidence
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  # A verbatim snapshot of the shared engine; see Packages/BrigliaLink/SNAPSHOT.md.
+  BrigliaLink:
+    path: Packages/BrigliaLink
+targets:
+  Briglia:
+    type: application
+    platform: iOS
+    sources:
+      - path: Briglia
+    dependencies:
+      - package: BrigliaLink
+      # (Build 5) "Add to Briglia", embedded in the app.
+      - target: BrigliaShare
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia
+        PRODUCT_NAME: Briglia
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Briglia
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSCameraUsageDescription: Briglia uses the camera to scan the pairing code shown on your computer and to take photos you send to your assistant.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Briglia uses the microphone to record voice notes for your assistant.
+        # (Media slice) "Save to Photos" in the viewer: add-only, asked on the first save.
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Briglia saves to your photo library only the photos and videos you choose to save.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""
+        # The simulator: signed ad hoc ("Sign to Run Locally", no account, no
+        # team). An unsigned app has no application identifier, and the
+        # Keychain refuses it (found 2026-11-16: "the device key cannot be
+        # read"). No entitlements there: the simulator never registers with
+        # Apple's push service (its tests use a fake Worker and the
+        # laboratory's made-up token).
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        # (Build 5) the simulator's ad hoc signature carries the App Group
+        # (shared with the share extension) and nothing else.
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Support/Briglia-Simulator.entitlements
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        # (Push slice) a device: Xcode's automatic signing for the company's
+        # team (Perma Evidence SA), with the push entitlement. The file says
+        # "development"; an App Store / TestFlight export re-signs it as
+        # "production" (Xcode's export, not this file).
+        "CODE_SIGNING_ALLOWED[sdk=iphoneos*]": YES
+        "CODE_SIGN_STYLE[sdk=iphoneos*]": Automatic
+        "CODE_SIGN_IDENTITY[sdk=iphoneos*]": Apple Development
+        "DEVELOPMENT_TEAM[sdk=iphoneos*]": D3NH2BPWCU
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Support/Briglia.entitlements
+        DEVELOPMENT_LANGUAGE: en
+        # Every configuration: woken by a background push (the Worker's
+        # registration nonce, plan §7.2). See the file's comment.
+        INFOPLIST_FILE: Support/Info.plist
+        # (Push slice) the push Worker's address (plan §7.2): the one
+        # build-time constant. Empty: this build has no push service (no
+        # Apple registration, no Worker, no permission asked).
+        # (TestFlight prep) the live Worker for device builds, Debug and
+        # Release; empty for every simulator build, so no test or laboratory
+        # run ever contacts it (tools/release-check.sh holds both).
+        BRIGLIA_PUSH_SERVICE: ""
+        "BRIGLIA_PUSH_SERVICE[sdk=iphoneos*]": https://briglia-push.permaevidence.workers.dev
+      configs:
+        Debug:
+          # Merged into the generated Info.plist; see the file's comment.
+          INFOPLIST_FILE: Support/Info-Debug.plist
+          # Apple's environment of a build Xcode installs.
+          BRIGLIA_PUSH_ENVIRONMENT: sandbox
+        Release:
+          # TestFlight and the App Store.
+          BRIGLIA_PUSH_ENVIRONMENT: production
+  # (Build 5, owner decisions of 2026-12-06) "Add to Briglia": the share
+  # sheet's extension. It stages what was shared in the App Group container
+  # (Briglia/Shared/SharedStaging.swift) and opens the app; it has no keys, no
+  # relays and sends nothing. Signed like the app: ad hoc for the simulator,
+  # the team's automatic signing for a device (after the account step:
+  # its bundle ID and the App Group are registered for the team).
+  BrigliaShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Share
+      - path: Briglia/Shared
+      - path: Briglia/Design
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.share
+        PRODUCT_NAME: BrigliaShare
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: Share/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEVELOPMENT_LANGUAGE: en
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        CODE_SIGN_ENTITLEMENTS: Support/BrigliaShare.entitlements
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        "CODE_SIGNING_ALLOWED[sdk=iphoneos*]": YES
+        "CODE_SIGN_STYLE[sdk=iphoneos*]": Automatic
+        "CODE_SIGN_IDENTITY[sdk=iphoneos*]": Apple Development
+        "DEVELOPMENT_TEAM[sdk=iphoneos*]": D3NH2BPWCU
+  # The link layer's unit tests: the layer's own sources and the test peer's
+  # core compiled into one bundle with BrigliaLink (no host app, so there is
+  # one copy of every type). LiveLink is the app's and is covered by the
+  # interface test. (The model is not in this bundle: its protocol
+  # `AssistantLink` has the name of BrigliaLink's `AssistantLink`, the
+  # computer's end the test peer drives, and BrigliaLink also has a type
+  # named `BrigliaLink`, so the two cannot be told apart by the module's
+  # name. The model has its own bundle below.)
+  BrigliaLinkLayerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: BrigliaTests
+      - path: Briglia/Link
+        excludes:
+          - LiveLink.swift
+      - path: tools/testpeer/Sources/PeerCore
+    dependencies:
+      - package: BrigliaLink
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.linklayertests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""
+  # The model's unit tests (Briglia/Model: the store the screens read, the
+  # seam's protocol, the sample data's link) with the link layer it needs,
+  # without the test peer: what a question on the screen acts on is decided
+  # there (`AppStore.stands`).
+  BrigliaModelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: BrigliaModelTests
+      - path: Briglia/Link
+        excludes:
+          - LiveLink.swift
+      - path: Briglia/Model
+      - path: Briglia/Shared
+      # (Build 5) what the share extension takes each item as.
+      - path: Share/ItemLoader.swift
+    dependencies:
+      - package: BrigliaLink
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.modeltests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""
+  # Drives the real app in the simulator against the test peer
+  # (tools/live-exchange.sh starts the peer and passes its pairing code).
+  BrigliaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: BrigliaUITests
+    dependencies:
+      - target: Briglia
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        TEST_TARGET_NAME: Briglia
+schemes:
+  Briglia:
+    build:
+      targets:
+        Briglia: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - package: BrigliaLink/BrigliaLinkTests
+        - BrigliaLinkLayerTests
+        - BrigliaModelTests
+  BrigliaLive:
+    build:
+      targets:
+        Briglia: all
+        BrigliaUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - BrigliaUITests
