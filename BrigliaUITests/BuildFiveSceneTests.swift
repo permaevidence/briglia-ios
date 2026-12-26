@@ -167,7 +167,10 @@ final class BuildFiveSceneTests: XCTestCase {
         Thread.sleep(forTimeInterval: 2)
         XCTAssertTrue(try computer("stage lab-full.jpg.old").hasPrefix("staged"))
         XCTAssertTrue(try computer("stage lab-large.jpg").hasPrefix("staged"))
-        XCTAssertEqual(try computer("staged-count"), "2")
+        // While the app is behind, the shared photo waits. The entry with an
+        // old token may go at once: the app clears those away whenever it
+        // looks at its chats, also behind.
+        XCTAssertEqual(try computer("staged-current"), "1", "the shared photo did not wait for the app to come to the front")
         // The extension does not open Briglia: the user does.
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20), "Briglia did not come to the front")

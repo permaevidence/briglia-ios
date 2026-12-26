@@ -106,6 +106,8 @@ public final class PeerAssistant {
     /// When false, a request is kept unanswered (`heldRequests`) until
     /// `answerHeldRequests`.
     public var answerRequests = true
+    /// Like CLI 0.2.83 and older: a request with `caps` is refused unheard.
+    public var refusesCaps = false
     /// Every request heard, in order.
     public private(set) var requests: [ControlMessage] = []
     public private(set) var heldRequests: [InboundItem] = []
@@ -360,12 +362,17 @@ public final class PeerAssistant {
         drainFrames(now: now)
     }
 
-    /// Answers the requests that were kept (`answerRequests` false).
-    public func answerHeldRequests(now: LinkTime) {
+    /// Answers the requests that were kept (`answerRequests` false). The
+    /// ones that are not `included` stay open.
+    public func answerHeldRequests(now: LinkTime, where included: (ControlMessage) -> Bool = { _ in true }) {
         let held = heldRequests
         heldRequests = []
         for item in held {
             guard case .request(let message) = item.kind else { continue }
+            guard included(message) else {
+                heldRequests.append(item)
+                continue
+            }
             run(answer(item, message, now: now), now: now)
         }
         drainFrames(now: now)
@@ -376,6 +383,15 @@ public final class PeerAssistant {
         let hint = try ControlMessage(.stateChanged, [])
         for device in machine.devices {
             run(try machine.unnumbered(hint, to: device.key, now: now), now: now)
+        }
+        drainFrames(now: now)
+    }
+
+    /// "A task began" or "it ended", to every paired phone (`status`).
+    public func say(working: Bool, now: LinkTime) throws {
+        let word = try ControlMessage(.status, [.init("state", .string(working ? "working" : "idle"))])
+        for device in machine.devices {
+            run(try machine.unnumbered(word, to: device.key, now: now), now: now)
         }
         drainFrames(now: now)
     }
@@ -482,6 +498,7 @@ public final class PeerAssistant {
             // answered or held (the tests' positive control).
             if [.keyAdd, .keyReplace, .serverSave, .serverCheck, .signIn].contains(message.type),
                let secret = message.text(message.type == .signIn ? "address" : "key") { secretsReceived.append(secret) }
+            if refusesCaps, message.has("caps") { return [] }
             guard answerRequests else {
                 heldRequests.append(item)
                 return []
@@ -577,8 +594,8 @@ public final class PeerAssistant {
             "status": .object([
                 .init("activity", .string("idle")), .init("steps", strings([])), .init("background", strings([])),
                 .init("stopping", strings([])), .init("waiting_settings", strings([])),
-                .init("memory", .string("📊 Context: 45k/250k (18%)")), .init("route", route), .init("version", .string("0.2.72")),
-                .init("update", .string("Up to date (0.2.72).")),
+                .init("memory", .string("📊 Context: 45k/250k (18%)")), .init("route", route), .init("version", .string("0.2.87")),
+                .init("update", .string("Up to date (0.2.87).")),
             ]),
             "settings": .object([
                 .init("keep_summaries", .string("10")), .init("prune_background", .bool(true)), .init("archive_inline", .bool(false)),
@@ -612,5 +629,57 @@ public final class PeerAssistant {
             ]),
             "assistants": .object([.init("lines", strings([]))]),
         ]
+    }
+}
+
+// Explicit delivery controls for the in-memory phone integration tests.
+// The normal request handler and every legacy fixture stay unchanged.
+extension PeerAssistant {
+    func loseFirstDelivery(_ text: String, now: LinkTime) throws {
+        _ = try machine.post(.chat(text), role: .assistant, to: .everyDevice, now: now, entropy: &entropy)
+    }
+
+    func delegatedOffer(_ association: LinkAssociation, main: PeerAssistant, now: LinkTime) throws -> PairingOffer {
+        guard devices.isEmpty else { throw LinkFailure.notReady }
+        machine = AssistantLink(assistant: publicKey, storage: storage) { [weak main] in
+            guard let main, case .bytes(let bytes) = main.storage.load(.pairings),
+                  let membership = try? MainMembership(computer: main.publicKey, pairings: bytes) else { return nil }
+            return DelegationAuthority(main: membership, target: association.target)
+        }
+        _ = machine.beginRecovery()
+        run(machine.finishRecovery([], now: now, entropy: &entropy), now: now)
+        return try machine.startDelegatedPairing(association, relays: [relayAddress], name: name, now: now, entropy: &entropy)
+    }
+
+    func finishHeldOperation(_ request: ControlMessage, result: AssistantOperationResult,
+                             omitReply: Bool = false, now: LinkTime) throws {
+        guard let index = heldRequests.firstIndex(where: { $0.itemID == request.requestID }) else {
+            throw LinkFailure.unknownReceipt
+        }
+        let item = heldRequests.remove(at: index)
+        let reply = omitReply ? nil : try result.reply(to: request)
+        let outcome = ItemOutcome.result(ok: result.code.ok, code: result.code.rawValue)
+        run(machine.finishEffect(item, outcome: outcome, reply: reply, now: now, entropy: &entropy), now: now)
+        drainFrames(now: now)
+    }
+
+    /// What the computer says after a restart in the middle of a request, or,
+    /// with a code, about one it doesn't accept at all. No result either way.
+    func loseHeldOperation(_ request: ControlMessage, refused code: String? = nil, now: LinkTime) throws {
+        guard let index = heldRequests.firstIndex(where: { $0.itemID == request.requestID }) else {
+            throw LinkFailure.unknownReceipt
+        }
+        let outcome = code.map { ItemOutcome.refused(code: $0) } ?? .uncertain
+        run(machine.finishEffect(heldRequests.remove(at: index), outcome: outcome, now: now, entropy: &entropy), now: now)
+        drainFrames(now: now)
+    }
+
+    func deliverOperationControl(_ message: ControlMessage, to device: LinkPublicKey, now: LinkTime) throws {
+        if message.type == .providerResult {
+            run(try machine.post(.control(message), to: .only(device), now: now, entropy: &entropy), now: now)
+        } else {
+            run(try machine.unnumbered(message, to: device, now: now), now: now)
+        }
+        drainFrames(now: now)
     }
 }

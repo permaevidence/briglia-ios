@@ -8,7 +8,7 @@ final class UpdatesSceneTests: XCTestCase {
     private var step = 0
     private var managed = false
     private let offer = "A new version of Briglia is ready."
-    private let waiting = "Will finish when Bree is free."
+    private let waiting = "The update will finish when Bree is free."
     private let failure = "Couldn't update Briglia. Your current version keeps working."
     private var banner: XCUIElement { app.buttons["chat.update.banner"] }
     private var action: XCUIElement { app.buttons["chat.update.action"] }

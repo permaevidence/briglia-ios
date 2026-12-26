@@ -108,7 +108,8 @@ final class VoiceRecorder {
 
     /// Begins recording. False: the microphone may not be used (or the
     /// recording could not start).
-    func start() async -> Bool {
+    func start(while ownsMicrophone: () -> Bool = { true }) async -> Bool {
+        guard ownsMicrophone() else { return false }
         discard()
         #if DEBUG
         // Test only (the laboratory): a prepared file stands for the
@@ -119,7 +120,7 @@ final class VoiceRecorder {
             return true
         }
         #endif
-        guard await AVAudioApplication.requestRecordPermission() else { return false }
+        guard await AVAudioApplication.requestRecordPermission(), ownsMicrophone() else { return false }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.record, mode: .default)
@@ -226,12 +227,13 @@ struct AttachmentTray: View {
                 HStack(spacing: 8) {
                     ForEach(files) { file in
                         let shown = file.shown(fullQuality: fullQuality)
-                        chip(symbol: Self.symbol(file.kind), poster: file.poster, name: shown.name,
+                        let name = file.kind == .voice ? L("Voice note") : shown.name
+                        chip(symbol: Self.symbol(file.kind), poster: file.poster, name: name,
                              detail: fullQuality && file.fullTooLarge
                                 ? L("Over 50 MB at full quality")
                                 : ByteCountFormatter.string(fromByteCount: Int64(shown.size), countStyle: .file),
                              warn: fullQuality && file.fullTooLarge,
-                             remove: Text("Remove \(shown.name)")) { onRemove(file.id) }
+                             remove: Text("Remove \(name)")) { onRemove(file.id) }
                             .accessibilityIdentifier("composer.file")
                     }
                     ForEach(preparing) { item in

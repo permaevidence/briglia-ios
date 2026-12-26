@@ -21,7 +21,7 @@ import XCTest
 ///    the player, the computer's file in Quick Look under its own name; no
 ///    named copy is left after any of them.
 /// 6. The relay stops: the header says "Connecting…" (no banner) for the
-///    grace period, then "Computer offline" with the banner; the relay is
+///    grace period, then "Not reachable" with the banner; the relay is
 ///    back: both go.
 /// 7. (test2, Italian) the tray with the switch and a video in progress, and
 ///    the viewer, the voice bubble and the video tiles on the scene's own
@@ -257,14 +257,14 @@ final class MediaSceneTests: XCTestCase {
         let banner = app.staticTexts["Your computer can't be reached. Messages wait here and are sent when it's back."]
         XCTAssertFalse(banner.exists, "the banner showed within the grace period")
         shot("73-grace-connecting")
-        XCTAssertTrue(app.staticTexts["Computer offline"].firstMatch.waitForExistence(timeout: 20), "the link still down after the grace is not offline")
+        XCTAssertTrue(app.staticTexts["Not reachable"].firstMatch.waitForExistence(timeout: 20), "the link still down after the grace is not offline")
         XCTAssertTrue(banner.exists, "no banner after the grace period")
         shot("74-grace-offline")
         _ = try computer("start-relay")
         XCTAssertTrue(banner.waitForNonExistence(timeout: 60), "the banner stayed after the relay came back")
-        XCTAssertFalse(app.staticTexts["Computer offline"].firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Not reachable"].firstMatch.exists)
         XCTAssertFalse(connecting.exists, "a stale \"Connecting…\" after the relay came back")
-        scene("M5 the relay stopped: \"Connecting…\" and no banner, then \"Computer offline\" and the banner after the grace; the relay back: both gone")
+        scene("M5 the relay stopped: \"Connecting…\" and no banner, then \"Not reachable\" and the banner after the grace; the relay back: both gone")
     }
 
     private func send(_ text: String) {
@@ -355,7 +355,7 @@ final class MediaSceneTests: XCTestCase {
         // The relay was started again under the viewer: connected again
         // before anything else is sent.
         let reconnected = NSPredicate { _, _ in
-            !self.app.staticTexts["Connecting…"].exists && !self.app.staticTexts["Computer offline"].exists
+            !self.app.staticTexts["Connecting…"].exists && !self.app.staticTexts["Not reachable"].exists
         }
         XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: reconnected, object: nil)], timeout: 60), .completed,
                        "the link did not come back after the relay was started again")

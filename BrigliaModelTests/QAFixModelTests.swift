@@ -121,6 +121,7 @@ final class QAFixModelTests: XCTestCase {
         let route = RemoteDesk.Ask.route(RouteChange(change: .server("srv-1"), expect: RemoteState.Route()))
         let own = "Your computer needs its OpenAI key for voice and images before it can use this. Add it on the computer, in briglia menu."
         XCTAssertEqual(RemoteMapping.openAIKeyRefusals, [
+            "This AI provider needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
             "This lane needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
             "Questo fornitore richiede una chiave API di OpenAI (Briglia la usa per leggere le pagine web). Aggiungi prima la chiave, poi sceglilo.",
         ])

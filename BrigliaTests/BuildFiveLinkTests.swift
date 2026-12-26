@@ -283,6 +283,30 @@ final class BuildFiveSendTests: XCTestCase {
         try checks.done()
     }
 
+    /// A voice note that waited in the composer goes after the files and
+    /// their text, like one just recorded, whatever the order they came in.
+    func testAKeptVoiceNoteIsSentAfterTheFilesAndTheirText() async throws {
+        var checks = Checks()
+        let hop = ManualHop()
+        let front = phone.front(hop)
+        try await paired()
+        hop.run()
+        front.attach(voice())
+        front.attach(photo())
+        front.compose("this one")
+        front.sendDraft()
+        checks.equal(front.draftFiles.count, 0)
+        await done(front)
+        await checks.eventually("the computer has the photo, the text and the voice note") {
+            await self.phone.pass(seconds: 1)
+            return self.world.act { _, assistant, _ in assistant.files.count == 2 && assistant.texts.contains("this one") }
+        }
+        let files = world.act { _, assistant, _ in assistant.files }
+        checks.equal(files.map(\.fileClass), [.photo, .voice])
+        checks.isNil(files.last?.attachedTo)
+        try checks.done()
+    }
+
     /// B5-F4. "Send the voice note alone": the voice note goes, the file and
     /// the text stay in the composer. A file too large at full quality
     /// without "Send compressed" (the view asks first): the same.
@@ -377,11 +401,89 @@ final class BuildFiveSendTests: XCTestCase {
         hop.run()
         front.attach(photo())
         front.compose("counted")
+        let files = front.draftFiles.map(\.id)
+        var answers: [Bool] = []
+        front.onFilesAnswered = { ids, taken in if ids == files { answers.append(taken) } }
         front.sendDraft()
         checks.equal(front.sendsInFlight, 1, "a batch handed to the host's queue was not counted")
+        checks.equal(front.filesLeaving, Set(files), "a file on its way could be offered again")
+        checks.equal(answers.count, 0, "a file was let go before the chat had it")
         await done(front)
         hop.run()
         checks.equal(front.sendsInFlight, 0, "a batch the host took is still counted")
+        checks.isTrue(front.filesLeaving.isEmpty)
+        checks.equal(answers, [true])
+        try checks.done()
+    }
+
+    /// The assistant was deleted on its computer. What was in the composer is
+    /// "Not sent" in the chat, also after the connection ended, and nothing
+    /// of it reaches the computer. If it can't be stored, it stays.
+    func testADeletedAssistantsDraftStaysInItsChatAsNotSent() async throws {
+        var checks = Checks()
+        let hop = ManualHop()
+        let front = phone.front(hop)
+        try await paired()
+        hop.run()
+        let none = await front.keepDraft()
+        checks.isTrue(none, "an empty composer can't be stored")
+        let files = [photo(), voice()]
+        files.forEach(front.attach)
+        front.compose("half a sentence")
+        await phone.host.stop()
+        let failed = await front.keepDraft()
+        checks.isFalse(failed)
+        checks.equal(front.draft, "half a sentence", "the draft is gone")
+        checks.equal(front.draftFiles.map(\.id), files.map(\.id), "the files are gone")
+        try checks.done()
+    }
+
+    func testAStoredDraftIsNeverSent() async throws {
+        var checks = Checks()
+        let hop = ManualHop()
+        let front = phone.front(hop)
+        try await paired()
+        hop.run()
+        front.attach(photo())
+        front.compose("half a sentence")
+        let assistant = try XCTUnwrap(front.scope?.assistant), device = try XCTUnwrap(front.scope?.device)
+        let kept = await front.keepDraft()
+        checks.isTrue(kept)
+        checks.equal(front.draft, "")
+        checks.isTrue(front.draftFiles.isEmpty)
+        for _ in 0..<5 {
+            world.clock.advance(seconds: 1)
+            await phone.host.tick()
+            world.tickAssistants()
+        }
+        let ended = await phone.host.forget(expected: assistant, device: device)
+        checks.isTrue(ended == .ended)
+        await checks.eventually("the chat without a connection") { self.phone.kept.count == 2 }
+        checks.equal(phone.kept.map(\.kind), [.file, .text])
+        checks.equal(phone.kept.last?.text, "half a sentence")
+        checks.isTrue(phone.kept.allSatisfy { front.archivedMark(of: $0) == .unsent }, "it doesn't say \"Not sent\"")
+        checks.isTrue(world.act { _, assistant, _ in assistant.files.isEmpty && assistant.texts.isEmpty }, "the draft reached the computer")
+        try checks.done()
+    }
+
+    /// Files the host did not take are said to be so: a kept voice note among
+    /// them is offered again.
+    func testFilesNotTakenAreAnswered() async throws {
+        var checks = Checks()
+        let hop = ManualHop()
+        let front = phone.front(hop)
+        try await paired()
+        hop.run()
+        var answers: [Bool] = []
+        front.onFilesAnswered = { answers.append($1) }
+        var empty = voice()
+        empty.bytes = []
+        front.sendFiles([empty], caption: "", scope: try XCTUnwrap(front.scope))
+        checks.equal(front.filesLeaving, [empty.id])
+        await done(front)
+        hop.run()
+        checks.equal(answers, [false])
+        checks.isTrue(front.filesLeaving.isEmpty)
         try checks.done()
     }
 
@@ -407,6 +509,52 @@ final class BuildFiveSendTests: XCTestCase {
         checks.isFalse(stale, "a close for the earlier departure acted on the next one")
         let second = await phone.host.restConnections(departure: 2)
         checks.isTrue(second)
+        try checks.done()
+    }
+
+    /// A question of the system (Face ID, a permission) and a look at Control
+    /// Center make the app inactive, not more. The session stays, and with it
+    /// what is being confirmed on it. Only a return from behind opens one.
+    func testAShortLookAwayKeepsTheSession() async throws {
+        var checks = Checks()
+        try await paired()
+        let sessions = await phone.snapshot.sessions
+        await phone.host.foreground()
+        var snapshot = await phone.snapshot
+        checks.equal(snapshot.sessions, sessions, "a new session was opened although the app was never behind")
+        checks.isTrue(snapshot.reconciled, "the open session was given up")
+        await phone.host.background()
+        await phone.host.foreground()
+        snapshot = await phone.snapshot
+        checks.equal(snapshot.sessions, sessions + 1, "a return from behind opened no session")
+        await checks.eventually("reconciled again") { await self.phone.snapshot.reconciled }
+        await phone.host.foreground()
+        snapshot = await phone.snapshot
+        checks.equal(snapshot.sessions, sessions + 1, "the return before counted for the look away after it")
+        try checks.done()
+    }
+
+    /// The network was away and is back after a short look away, such as at
+    /// Control Center: the relay is dialled at once, not when its wait ends.
+    func testAShortLookAwayDialsAWaitingRelay() async throws {
+        var checks = Checks()
+        try await paired()
+        let sessions = await phone.snapshot.sessions
+        world.setOffline(true)
+        world.dropConnections()
+        for _ in 0..<20 { await phone.pass(seconds: 6) }
+        world.setOffline(false)
+        let opened = world.everOpened
+        await phone.pass(seconds: 1)
+        world.settle()
+        checks.equal(world.everOpened, opened, "the relay does not wait: the test shows nothing")
+        await phone.host.foreground()
+        await checks.eventually("connected and reconciled, with no time passing") {
+            await self.phone.host.tick()
+            return await self.phone.snapshot.reconciled
+        }
+        let after = await phone.snapshot.sessions
+        checks.equal(after, sessions + 1)
         try checks.done()
     }
 

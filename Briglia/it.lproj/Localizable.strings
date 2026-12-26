@@ -19,14 +19,14 @@
 
 /* Benvenuto e abbinamento */
 "Your assistant lives on your computer.\nThis is how you talk to it." = "Il tuo assistente vive sul tuo computer.\nQui puoi parlargli.";
-"On your computer, open **briglia menu**." = "Sul computer, apri **briglia menu**.";
-"Choose **Phone app**. A code appears." = "Scegli **App telefono**. Appare un codice.";
+"On your computer, open the Briglia app or **briglia menu**." = "Sul computer, apri l'app Briglia o **briglia menu**.";
+"Choose **Pair your iPhone** (in the menu: **Phone app**). A code appears." = "Scegli **Abbina il tuo iPhone** (nel menu: **App per il telefono**). Appare un codice.";
 "Scan the code with this phone." = "Inquadra il codice con questo telefono.";
 "Scan the code" = "Inquadra il codice";
 "Try the demo first" = "Prova prima la demo";
 "End-to-end encrypted. No account." = "Cifrato da un capo all'altro. Nessun account.";
 "Scan the code on your computer" = "Inquadra il codice sul computer";
-"Open **briglia menu** and choose **Phone app**." = "Apri **briglia menu** e scegli **App telefono**.";
+"In the Briglia app: **Pair your iPhone**. In **briglia menu**: **Phone app**." = "Nell'app Briglia: **Abbina il tuo iPhone**. In **briglia menu**: **App per il telefono**.";
 "The code works for 10 minutes and only once." = "Il codice vale 10 minuti e una volta sola.";
 "%@ is ready" = "%@ è disponibile";
 "Paired with %@" = "Abbinamento con %@ riuscito";
@@ -92,10 +92,8 @@
 "Right now" = "Adesso";
 "Last task" = "Ultimo lavoro";
 "In the background" = "In secondo piano";
-"Memory" = "Memoria";
-"%d%% full" = "Piena al %d%%";
+"Still finishing" = "Ancora in corso";
 "%dk of %dk" = "%dk su %dk";
-"Older work is tidied away on its own. Nothing is forgotten; it moves to long-term memory." = "Il lavoro meno recente si riordina da solo. Niente va perso: passa alla memoria a lungo termine.";
 "Model" = "Modello";
 "Spending today" = "Spesa di oggi";
 "%@ this month" = "%@ questo mese";
@@ -107,34 +105,29 @@
 
 /* Assistenti */
 "Assistants" = "Assistenti";
-"Add an assistant" = "Aggiungi un assistente";
-"Each assistant is paired on its own, with the code its computer shows. They don't see each other's chats." = "Ogni assistente si abbina per conto suo, con il codice mostrato dal suo computer. Non vedono le chat degli altri.";
 
 /* Impostazioni */
 "On %@ · Briglia %@" = "Su %@ · Briglia %@";
 "Rename" = "Rinomina";
-"How it thinks" = "Come ragiona";
 "Web" = "Web";
 "Free search" = "Ricerca gratuita";
 "Your keys" = "Le tue chiavi";
 "Helpers" = "Aiutanti";
 "Voice notes" = "Vocali";
 "On your computer" = "Sul tuo computer";
-"Memory and cost" = "Memoria e costi";
 "Spending" = "Spesa";
 "%@ today" = "%@ oggi";
 "This phone" = "Questo telefono";
 "Notifications" = "Notifiche";
 "Advanced" = "Avanzate";
 "About" = "Informazioni";
-"Sign-in, API keys, backups to restore and deleting all data stay on your computer, in briglia menu." = "Accessi, chiavi API, ripristino dei backup e cancellazione dei dati restano sul computer, in briglia menu.";
 "Rename this assistant" = "Rinomina questo assistente";
 "The new name is used here and on your computer." = "Il nuovo nome vale qui e sul tuo computer.";
 
 "Provider" = "Fornitore";
 "Recommended" = "Consigliato";
 "Your own server" = "Il tuo server";
-"Providers are connected on your computer. Here you choose among the ones that are ready." = "I fornitori si collegano dal computer. Qui scegli tra quelli già pronti.";
+"Change the server" = "Modifica il server";
 "Fast and inexpensive" = "Veloce ed economico";
 "Most capable" = "Il più capace";
 "Quick, good with images" = "Rapido, bravo con le immagini";
@@ -143,7 +136,7 @@
 "Another model…" = "Un altro modello…";
 "Another model" = "Un altro modello";
 "Type the model's exact identifier as your provider lists it." = "Scrivi l'identificativo esatto del modello, come lo indica il fornitore.";
-"Thinking effort" = "Impegno nel ragionare";
+"Thinking effort" = "Impegno di ragionamento";
 "Low" = "Basso";
 "Medium" = "Medio";
 "High" = "Alto";
@@ -171,12 +164,8 @@
 "Same as the main model" = "Come il principale";
 "A cheaper model for simple helper work can lower the cost." = "Un modello più economico per i lavori semplici può ridurre i costi.";
 
-"Free up memory now" = "Libera memoria adesso";
-"This is the working memory for the current conversation. Freeing it tidies finished work into long-term memory; nothing is lost." = "È la memoria di lavoro della conversazione in corso. Liberandola, il lavoro finito passa alla memoria a lungo termine: niente va perso.";
 "Tidy up in the background" = "Riordina in secondo piano";
-"Keeps working while memory is tidied. Turn off for models with a small memory." = "Continua a lavorare mentre riordina la memoria. Da spegnere con i modelli che hanno poca memoria.";
 "Recent tasks kept in detail" = "Lavori recenti tenuti in dettaglio";
-"More means recent work is remembered in more detail, and memory fills sooner." = "Un numero più alto conserva più dettagli sui lavori recenti, e la memoria si riempie prima.";
 
 "This month" = "Questo mese";
 "Limits" = "Limiti";
@@ -215,10 +204,11 @@
 "Save a memory backup on the computer" = "Salva un backup della memoria sul computer";
 "Restoring a backup and deleting all data are done on your computer, so they can't happen by a slip of the thumb." = "Ripristino di un backup e cancellazione dei dati si fanno dal computer, così non capitano per un tocco sbagliato.";
 
-"Version 0.1.0 (1)" = "Versione 0.1.0 (1)";
+"Version %1$@ (%2$@)" = "Versione %1$@ (%2$@)";
 "Made by" = "Realizzata da";
 "Privacy" = "Privacy";
 "Licences" = "Licenze";
+"licences.intro" = "Questo software open source fa parte dell'app.";
 "This app talks only to your own Briglia. No account, no tracking." = "Questa app parla solo con il tuo Briglia. Nessun account, nessun tracciamento.";
 
 /* Conversazione dimostrativa */
@@ -254,7 +244,6 @@
 /* Stato e memoria (seconda revisione) */
 "A model change is waiting. It applies when the current task is finished." = "C'è un cambio di modello in attesa. Vale da quando finisce il lavoro in corso.";
 "Restoring a backup and deleting all data stay on your computer, in briglia menu." = "Ripristino di un backup e cancellazione dei dati restano sul computer, in briglia menu.";
-"This is the working memory for the current conversation. Older work is tidied away on its own; nothing is forgotten, it moves to long-term memory." = "È la memoria di lavoro della conversazione in corso. Il lavoro meno recente si riordina da solo: niente va perso, passa alla memoria a lungo termine.";
 "Tidies finished work away right now. Rarely needed, since it happens on its own." = "Riordina subito il lavoro finito. Serve di rado, perché succede da solo.";
 "Yes" = "Sì";
 "No" = "No";
@@ -273,14 +262,12 @@
 "Copy your key from opencode.ai, then paste it here." = "Copia la chiave da opencode.ai, poi incollala qui.";
 "Create a key at platform.openai.com, then paste it here." = "Crea una chiave su platform.openai.com, poi incollala qui.";
 "Waiting for %@ to finish" = "In attesa che %@ finisca";
+"Changes when %@ has finished" = "Cambia quando %@ ha finito";
 "Your change is saved. It applies when the current task is done." = "La modifica è salvata. Vale da quando finisce il lavoro in corso.";
 "Manage this provider" = "Gestisci questo fornitore";
 "Add a provider" = "Aggiungi un fornitore";
 "The provider is the service that runs the model. Tap one to use it." = "Il fornitore è il servizio che fa girare il modello. Toccane uno per usarlo.";
-"Models from %@" = "Modelli di %@";
-"Briglia's choice (%@)" = "Scelta di Briglia (%@)";
 "Let OpenRouter choose" = "Lascia scegliere a OpenRouter";
-"OpenRouter can run the same model on different companies' machines. Each model remembers its own choice. Leave it unless you were told to change it." = "OpenRouter può far girare lo stesso modello sulle macchine di aziende diverse. Ogni modello ricorda la sua scelta. Lascia così, a meno che non ti sia stato detto di cambiare.";
 "Address" = "Indirizzo";
 "Key" = "Chiave";
 "In use" = "In uso";
@@ -333,11 +320,8 @@
 "Set up on the computer" = "Configurato dal computer";
 
 /* The real link layer (first wiring slice) */
-"This version of the app only chats. Status, Stop and the settings below are not connected to your computer yet." = "Questa versione dell'app serve solo a chattare. Stato, Stop e le impostazioni qui sotto non sono ancora collegati al tuo computer.";
 "Some messages were not delivered." = "Alcuni messaggi non sono stati consegnati.";
-"A file was sent. This version of the app cannot show files yet." = "È stato inviato un file. Questa versione dell'app non può ancora mostrare i file.";
 "This version of the app cannot change settings on the computer yet." = "Questa versione dell'app non può ancora cambiare le impostazioni sul computer.";
-"This version of the app cannot send voice notes or files yet." = "Questa versione dell'app non può ancora inviare note vocali o file.";
 
 /* Pairing with the computer's code, and the chats the phone keeps (slice 2). */
 "No longer connected" = "Non più collegato";
@@ -349,7 +333,6 @@
 "This is not a Briglia pairing code." = "Questo non è un codice di abbinamento Briglia.";
 "This code has expired. Show a new one on your computer." = "Questo codice è scaduto. Mostrane uno nuovo sul computer.";
 "This code cannot be used with this version of the app." = "Questo codice non può essere usato con questa versione dell'app.";
-"This phone is already connected to an assistant. Forget it first, in Settings, under Connection." = "Questo telefono è già collegato a un assistente. Prima dimenticalo, in Impostazioni, alla voce Collegamento.";
 "The code could not be saved on this phone. Try again." = "Non è stato possibile salvare il codice su questo telefono. Riprova.";
 "Paste the code instead" = "Incolla il codice";
 "Scan the code instead" = "Inquadra il codice";
@@ -363,6 +346,7 @@
 "Waiting for your computer to answer." = "In attesa della risposta del computer.";
 "Your computer did not answer. The code may have expired or been used already. Show a new code and try again." = "Il computer non ha risposto. Il codice potrebbe essere scaduto o già usato. Mostra un nuovo codice e riprova.";
 "Try again" = "Riprova";
+"Opening Briglia…" = "Apertura di Briglia…";
 "Disconnects this phone from %@. The chat stays on this phone until you delete it. Your assistant and its memory stay on your computer." = "Scollega questo telefono da %@. La chat resta su questo telefono finché non la elimini. L'assistente e la sua memoria restano sul computer.";
 "Delete this chat" = "Elimina questa chat";
 "Delete this chat?" = "Eliminare questa chat?";
@@ -390,8 +374,6 @@
 "Helper models are chosen on your computer." = "I modelli degli aiutanti si scelgono sul computer.";
 "Hosted by: Briglia's choice" = "Ospitato da: scelta di Briglia";
 "Hosted by: OpenRouter's choice" = "Ospitato da: scelta di OpenRouter";
-"In use: %@" = "In uso: %@";
-"In use: %@. Higher effort gives more careful answers and takes longer." = "In uso: %@. Un impegno maggiore dà risposte più accurate e richiede più tempo.";
 "It applies when the current task is done." = "Si applica quando il lavoro in corso è finito.";
 "Keep %d" = "Conserva %d";
 "Keep every recent task in detail" = "Conserva in dettaglio tutti i lavori recenti";
@@ -399,8 +381,6 @@
 "Model: %@" = "Modello: %@";
 "Not measured yet" = "Non ancora misurato";
 "Not set" = "Non impostato";
-"Notifications on this phone come with a later version of the app." = "Le notifiche su questo telefono arriveranno con una versione successiva dell'app.";
-"OpenRouter can run the same model on different companies' machines. Each model remembers its own choice. A particular company is chosen on your computer." = "OpenRouter può far girare lo stesso modello sulle macchine di aziende diverse. Ogni modello ricorda la propria scelta. Un'azienda precisa si sceglie sul computer.";
 "Paired %@" = "Abbinato il %@";
 "Phones" = "Telefoni";
 "Reading %@'s settings from your computer…" = "Lettura delle impostazioni di %@ dal computer…";
@@ -409,7 +389,6 @@
 "Remove…" = "Rimuovi…";
 "Remove %@" = "Rimuovi %@";
 "Remove and erase %@" = "Rimuovi e cancella %@";
-"Rename to %@" = "Rinomina in %@";
 "Restart" = "Riavvia";
 "Restart %@?" = "Riavviare %@?";
 "Save" = "Salva";
@@ -418,8 +397,7 @@
 "Stop" = "Ferma";
 "Switch to %@" = "Passa a %@";
 "That phone stops receiving messages. With erase, it also deletes its copy of the chat the next time it is online." = "Quel telefono smette di ricevere messaggi. Con la cancellazione elimina anche la sua copia della chat la prossima volta che è online.";
-"The provider is the service that runs the model. Tap one to use it. Adding a provider from the phone comes with the next version of the app." = "Il fornitore è il servizio che fa girare il modello. Toccane uno per usarlo. Aggiungere un fornitore dal telefono sarà possibile con la prossima versione dell'app.";
-"Thinking effort: %@" = "Impegno nel ragionare: %@";
+"Thinking effort: %@" = "Impegno di ragionamento: %@";
 "This can't be changed from the phone." = "Questo non si può cambiare dal telefono.";
 "This could not be sent. Try again in a moment." = "Non è stato possibile inviarlo. Riprova tra poco.";
 "This phone's connection changed before it was done, so nothing was done." = "Il collegamento di questo telefono è cambiato prima che fosse fatto, quindi non è stato fatto nulla.";
@@ -428,6 +406,7 @@
 "Update…" = "Aggiorna…";
 "Use this model" = "Usa questo modello";
 "Waiting for your computer…" = "In attesa del computer…";
+"Loading…" = "Caricamento…";
 "Which service reads the pages Briglia opens." = "Quale servizio legge le pagine che Briglia apre.";
 "Working on it." = "Ci sta lavorando.";
 "Your computer did not accept this request." = "Il computer non ha accettato questa richiesta.";
@@ -443,8 +422,6 @@
 "Not known yet." = "Non ancora noto.";
 "Your computer left part of its answer out, because it was too large: %@." = "Il computer ha lasciato fuori una parte della risposta perché era troppo grande: %@.";
 "This phone could not tell yet whether this was saved to be sent. It looks again; do not press again until it says." = "Questo telefono non sa ancora se la richiesta è stata salvata per essere inviata. Ricontrolla da solo; non premere di nuovo finché non lo dice.";
-"That name cannot be used: it must be one line of at most 64 characters." = "Questo nome non si può usare: deve stare su una riga e avere al massimo 64 caratteri.";
-"That name cannot be used: it must be one line of at most 64 characters, and not \"confirm\"." = "Questo nome non si può usare: deve stare su una riga, avere al massimo 64 caratteri e non essere \"confirm\".";
 
 /* Third slice, correction round 2. */
 "Not known yet" = "Non ancora noto";
@@ -456,7 +433,7 @@
 "A sign-in is already waiting. Finish or cancel it first." = "Un accesso è già in attesa. Completalo o annullalo prima.";
 "Add a key" = "Aggiungi una chiave";
 "Add a key for %@" = "Aggiungi una chiave per %@";
-"Address, for example http://192.168.1.20:8080/v1" = "Indirizzo, per esempio http://192.168.1.20:8080/v1";
+"E.g. http://192.168.1.20:8080/v1" = "Es. http://192.168.1.20:8080/v1";
 "Cancel the sign-in" = "Annulla l'accesso";
 "Change the address, model or key" = "Cambia indirizzo, modello o chiave";
 "ChatGPT is added only through the official Sign in with ChatGPT. A sign-in made on the computer with the older route can be used or signed out here." = "ChatGPT si aggiunge solo con l'accesso ufficiale Sign in with ChatGPT. Un accesso effettuato sul computer con il metodo precedente si può usare o chiudere da qui.";
@@ -474,7 +451,7 @@
 "Not signed in" = "Accesso non effettuato";
 "Open the sign-in page" = "Apri la pagina di accesso";
 "Paste it within about five minutes. The address is sent to your computer only, and not kept on this phone." = "Incollalo entro circa cinque minuti. L'indirizzo va solo al tuo computer e non resta su questo telefono.";
-"Paste the address your browser ended on" = "Incolla l'indirizzo su cui si è fermato il browser";
+"Paste the browser's address here" = "Incolla qui l'indirizzo del browser";
 "Paste the key" = "Incolla la chiave";
 "Remove this server" = "Rimuovi questo server";
 "Replace the key for %@" = "Sostituisci la chiave per %@";
@@ -529,6 +506,9 @@
 "Briglia may not use the microphone. You can allow it in Settings." = "Briglia non può usare il microfono. Puoi consentirlo in Impostazioni.";
 "Choose files with the + button to send them." = "Scegli i file con il pulsante + per inviarli.";
 "Not sent: too large without a file host" = "Non inviato: troppo grande senza un server di file";
+"Not sent: the upload didn't finish" = "Non inviato: il caricamento non è riuscito";
+"No connection. Your files are still here. Send them again when you're back online." = "Nessuna connessione. I tuoi file sono ancora qui. Inviali di nuovo quando torni online.";
+"No connection. Your voice note is still here. Send it again when you're back online." = "Nessuna connessione. Il tuo vocale è ancora qui. Invialo di nuovo quando torni online.";
 "OK" = "OK";
 "Receiving…" = "In arrivo…";
 "The files could not be sent. Try again." = "Non è stato possibile inviare i file. Riprova.";
@@ -581,9 +561,6 @@
 "For experts" = "Per esperti";
 "Maintenance" = "Manutenzione";
 "With %@" = "Con %@";
-"Pair another assistant" = "Abbina un altro assistente";
-"This phone is connected to one assistant at a time for now. To pair another one, forget this one first." = "Per ora questo telefono si collega a un assistente alla volta. Per abbinarne un altro, dimentica prima questo.";
-"Tap an assistant to switch to it. The rows below are for the one with the checkmark." = "Tocca un assistente per sceglierlo. Le righe qui sotto riguardano quello con la spunta.";
 
 /* (Slice media) foto e video compressi per impostazione predefinita; "Qualità originale" invia gli originali. */
 "Full quality" = "Qualità originale";
@@ -667,7 +644,8 @@
 "Briglia for Mac %@" = "Briglia per Mac %@";
 "Updates are installed from your default assistant." = "Gli aggiornamenti si installano dall'assistente predefinito.";
 "Checking for an update…" = "Controllo degli aggiornamenti…";
-"Will finish when %@ is free." = "Si completerà quando %@ avrà finito il lavoro in corso.";
+"The update will finish when %@ is free." = "L'aggiornamento si completerà quando %@ avrà finito il lavoro in corso.";
+"The update will finish when every assistant is free." = "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso.";
 "Waiting for Briglia for Mac on the computer." = "In attesa di Briglia per Mac sul computer.";
 "Updating Briglia…" = "Aggiornamento di Briglia…";
 "Installing. This can't be cancelled now." = "Installazione in corso. Ora non si può annullare.";
@@ -706,3 +684,193 @@
 "Your computer couldn't read its update records. Look at Briglia on the computer." = "Il computer non è riuscito a leggere i dati degli aggiornamenti. Controlla Briglia sul computer.";
 "Briglia is updating, try again in a moment." = "Briglia si sta aggiornando, riprova tra un momento.";
 "Look again" = "Controlla di nuovo";
+
+/* Assistant navigation */
+"Opens the assistant list" = "Apre l'elenco degli assistenti";
+"assistants.unread" = "Messaggi non letti, %@";
+"assistants.otherUnread" = "Messaggi non letti nelle altre chat, %@";
+"assistants.off" = "Spento";
+"assistants.failed" = "Non si è avviato";
+"assistants.kept" = "Non più collegati";
+"Not reachable" = "Non raggiungibile";
+"Chat not connected yet" = "Chat non ancora collegata";
+"New assistant" = "Nuovo assistente";
+"Connect a computer" = "Collega un computer";
+"To add a computer, scan the code it shows." = "Per aggiungere un computer, inquadra il codice che mostra.";
+"The chat on the screen changed, so nothing was done. Try again." = "La chat sullo schermo è cambiata, quindi non è stato fatto nulla. Riprova.";
+
+/* Collegamento di un computer */
+"Check code" = "Controlla il codice";
+"Name in the code" = "Nome indicato nel codice";
+"This iPhone will be able to use and manage all the assistants on this computer, including ones you create later. Only connect phones you trust." = "Questo iPhone potrà usare e gestire tutti gli assistenti di questo computer, anche quelli che creerai in seguito. Collega solo telefoni di cui ti fidi.";
+"This computer is already connected, or is being connected right now. If it can't be reached, disconnect it in Settings first." = "Questo computer è già collegato o si sta collegando proprio ora. Se non è raggiungibile, prima scollegalo in Impostazioni.";
+"This computer is still being removed from this phone. Wait a moment." = "La rimozione di questo computer dal telefono è ancora in corso. Attendi un momento.";
+"The connection was interrupted. Try again." = "Il collegamento si è interrotto. Riprova.";
+"This chat is no longer available." = "Questa chat non è più disponibile.";
+"Some saved connections could not be opened. Try again." = "Non è stato possibile aprire alcuni collegamenti salvati. Riprova.";
+"This computer may already be connected, but its chat can't be opened right now. Try again." = "Questo computer potrebbe essere già collegato, ma in questo momento non è possibile aprire la sua chat. Riprova.";
+"Forget and delete" = "Dimentica ed elimina";
+"If this keeps happening, you can forget the connection that can't be opened. Its chats are deleted from this iPhone for good. Nothing is deleted on your computer, which still lists this iPhone. Then you can scan the computer's code again." = "Se continua a succedere, puoi dimenticare il collegamento che non si apre. Le sue chat vengono eliminate per sempre da questo iPhone. Sul computer non viene eliminato nulla e questo iPhone resta nel suo elenco. Poi puoi inquadrare di nuovo il codice del computer.";
+"If this keeps happening, you can forget %@. Its chat is deleted from this iPhone for good. Nothing is deleted on your computer, which still lists this iPhone. To connect it again, remove the computer from this iPhone and scan its code." = "Se continua a succedere, puoi dimenticare %@. La sua chat viene eliminata per sempre da questo iPhone. Sul computer non viene eliminato nulla e questo iPhone resta nel suo elenco. Per ricollegarlo, rimuovi il computer da questo iPhone e inquadra il suo codice.";
+"More than one chat claims the same assistant. Check the saved connections." = "Più chat risultano dello stesso assistente. Controlla i collegamenti salvati.";
+
+/* Settings with several assistants */
+"This assistant" = "Questo assistente";
+"This computer" = "Questo computer";
+"This iPhone" = "Questo iPhone";
+"Updates" = "Aggiornamenti";
+"Affects both assistants on %@." = "Vale per entrambi gli assistenti su %@.";
+"Affects all %1$d assistants on %2$@." = "Vale per tutti e %1$d gli assistenti su %2$@.";
+"Changes here also apply to the other assistant on %@, unless it has its own setting." = "Le modifiche valgono anche per l'altro assistente su %@, a meno che non abbia un'impostazione propria.";
+"Changes here also apply to the other assistants on %@, except those with their own setting." = "Le modifiche valgono anche per gli altri assistenti su %@, tranne quelli con un'impostazione propria.";
+"Changes here apply only to %1$@, which keeps its own setting from then on. To change the shared one, open the settings of %2$@." = "Le modifiche valgono solo per %1$@, che da quel momento avrà un'impostazione propria. Per cambiare quella condivisa, apri le impostazioni di %2$@.";
+"To change this, open the settings of %@." = "Per cambiarlo, apri le impostazioni di %@.";
+"To see or remove connected phones, open the settings of %@." = "Per vedere o rimuovere i telefoni collegati, apri le impostazioni di %@.";
+"Every phone connected to %@. Removing one removes it from all the assistants. It keeps its chats unless you also erase them." = "Tutti i telefoni collegati a %@. Se ne rimuovi uno, non può più usare nessun assistente. Conserva le sue chat, a meno che tu non le faccia cancellare.";
+"Remove and erase its chats" = "Rimuovi e cancella le sue chat";
+"That phone can no longer use any assistant on %@. With erase, it also deletes its copy of the chats the next time it is online." = "Quel telefono non potrà più usare nessun assistente su %@. Con la cancellazione elimina anche la sua copia delle chat la prossima volta che è online.";
+"All assistants on %1$@ share one ChatGPT account. Signing in or choosing it here changes only %2$@. Signing out affects every assistant that uses it." = "Tutti gli assistenti su %1$@ usano lo stesso account ChatGPT. Se accedi o lo scegli qui, cambia solo l'AI di %2$@. Se esci, vale per tutti gli assistenti che lo usano.";
+"Sign in with the ChatGPT account already saved on your computer. To use a different one, change it in Briglia on the computer." = "Accedi con l'account ChatGPT già salvato sul computer. Per usarne un altro, cambialo in Briglia sul computer.";
+"The sign-in could not be started from here. Try again, or sign in to ChatGPT in Briglia on the computer." = "Non è stato possibile avviare l'accesso da qui. Riprova, oppure accedi a ChatGPT in Briglia sul computer.";
+"The sign-in did not work. If you used a different ChatGPT account, change it first in Briglia on the computer, then try again." = "L'accesso non è riuscito. Se hai usato un altro account ChatGPT, cambialo prima in Briglia sul computer, poi riprova.";
+"To sign out, first choose another AI for %@." = "Per uscire, scegli prima un'altra AI per %@.";
+"This sign-in is removed from your computer. To use it again, you sign in again." = "Questo accesso viene rimosso dal computer. Per usarlo di nuovo dovrai accedere un'altra volta.";
+"This sign-in is removed from %@. Assistants that use it stop answering until you sign in again or choose another AI for them." = "Questo accesso viene rimosso da %@. Gli assistenti che lo usano non rispondono più finché non accedi di nuovo o scegli per loro un'altra AI.";
+"Only for %@." = "Solo per %@.";
+"You turn notifications on or off in the iPhone's Settings." = "Le notifiche si attivano e si disattivano nelle Impostazioni dell'iPhone.";
+
+/* AI choice */
+"AI for %@" = "AI per %@";
+"Only for %@. Each assistant has its own." = "Solo per %@. Ogni assistente ha la sua.";
+"Apply" = "Applica";
+"Use this choice" = "Usa questa scelta";
+"Accounts and keys" = "Account e chiavi";
+"Provider default" = "Predefinito del fornitore";
+"Minimal" = "Minimo";
+"Extra high" = "Molto alto";
+"Automatic · OpenRouter" = "Automatica · OpenRouter";
+"Remembered choice" = "Scelta memorizzata";
+"%@ · slower than usual" = "%@ · più lento del solito";
+"Choose a provider" = "Scegli un fornitore";
+"OpenRouter model ID" = "ID del modello OpenRouter";
+"Copy the model's name from openrouter.ai, for example deepseek/deepseek-v4.1-flash-1214." = "Copia il nome del modello da openrouter.ai, per esempio deepseek/deepseek-v4.1-flash-1214.";
+"Set up a provider in Accounts and keys." = "Configura un fornitore in Account e chiavi.";
+"AI choice applied." = "Scelta dell'AI applicata.";
+"The AI settings changed. Review the current choices." = "Le impostazioni dell'AI sono cambiate. Controlla le scelte attuali.";
+"The AI wasn't changed. Choose again." = "L'AI non è cambiata. Scegli di nuovo.";
+"The computer hasn't confirmed this choice." = "Il computer non ha confermato questa scelta.";
+"In use now · %@" = "In uso ora · %@";
+"Review current choices" = "Controlla le scelte attuali";
+"Refresh" = "Aggiorna";
+"The list of companies changed." = "L'elenco delle aziende è cambiato.";
+
+/* New assistant */
+"Choose a character" = "Scegli un personaggio";
+"Same AI as %@" = "Stessa AI di %@";
+"Choose a different AI" = "Scegli un'AI diversa";
+"Create %@" = "Crea %@";
+"creation.warning" = "Dai a ogni assistente un ambito diverso, come lavoro, salute o questioni personali. Hanno memorie separate e possono scriversi, ma se due lavorano sugli stessi file, uno può annullare le modifiche dell'altro.";
+"Enter a name." = "Inserisci un nome.";
+"Use at most 40 characters." = "Usa al massimo 40 caratteri.";
+"The name must be on one line, without special characters." = "Il nome deve stare su una riga, senza caratteri speciali.";
+"“confirm” is reserved. Choose another name." = "“confirm” è riservato. Scegli un altro nome.";
+"This name is already in use. Choose another one." = "Questo nome è già in uso. Scegline un altro.";
+"This character is already in use. Choose another one." = "Questo personaggio è già in uso. Scegline un altro.";
+"creation.unsupported" = "Al momento non puoi creare assistenti da questo iPhone. Fallo in Briglia sul computer.";
+"creation.unavailable" = "Collegati al primo assistente di questo computer per crearne un altro.";
+"creation.busy" = "Il computer è occupato. Riprova tra poco.";
+"change.busy" = "Non è cambiato nulla perché il computer è occupato. Chiudi questa pagina e riprova tra poco. Se il problema persiste, riavvia il computer.";
+"creation.full" = "Su questo computer ci sono già otto assistenti. Per crearne un altro, prima eliminane uno.";
+"creation.unconfirmed" = "Il nuovo assistente non è ancora confermato. Controlla l'elenco degli assistenti prima di crearne un altro.";
+"creation.created" = "Assistente creato. La chat potrebbe impiegare qualche istante per collegarsi.";
+"creation.changed" = "Nel frattempo è cambiato qualcosa sul computer. Chiudi questa pagina e ricomincia.";
+"form.outdated" = "Nel frattempo è cambiato qualcosa sul computer, quindi non è stato inviato nulla. Controlla e riprova.";
+"creation.failed" = "L'assistente non è stato creato. Chiudi questa pagina e riprova.";
+"Resume assistant creation" = "Riprendi la creazione dell'assistente";
+
+/* Assistant settings */
+"manage.title" = "Impostazioni di %@";
+"manage.character" = "Personaggio · %@";
+"manage.review" = "Elimina assistente…";
+"manage.retryReview" = "Elimina di nuovo…";
+"manage.retryWarning" = "Il computer non ha ancora confermato l'eliminazione. Potrebbe ancora avvenire. Puoi chiederla di nuovo.";
+"manage.question" = "Eliminare %@?";
+"manage.loss" = "L'eliminazione interrompe il lavoro in corso e cancella definitivamente da %@ la memoria privata, i promemoria, le automazioni e le impostazioni dell'assistente. Non puoi annullare questa operazione.";
+"manage.kept" = "Viene eliminata anche la sua chat su questo iPhone. Quello che ha scritto agli altri assistenti resta, e restano anche i tuoi file, gli account e le chat sugli altri telefoni.";
+"manage.permanent" = "Non verrà creato alcun backup.";
+"manage.verify" = "Verifica la tua identità";
+"manage.reason" = "Per eliminare %@";
+"manage.checking" = "Verifica dell'identità…";
+"manage.denied" = "Non è stato possibile verificare la tua identità. Non è stato eliminato nulla.";
+"manage.deniedAgain" = "Non è stato possibile verificare la tua identità. Non è stata inviata una nuova richiesta.";
+"manage.noPasscode" = "Questo iPhone non ha un codice di sblocco, quindi non può verificare la tua identità. Impostane uno nell'app Impostazioni oppure elimina l'assistente sul computer.";
+"manage.verified" = "Identità verificata. Conferma l'eliminazione qui sotto.";
+"manage.delete" = "Elimina %@";
+"manage.proposal" = "Nome e personaggio richiesti · %@ · %@";
+"manage.unknown" = "Il computer non ha ancora confermato. Chiudi questa pagina e controlla l'elenco degli assistenti.";
+"manage.unclear" = "Non si sa se la modifica è stata fatta. Chiudi questa pagina e controlla l'elenco degli assistenti.";
+"manage.isDeleted" = "Questo assistente è stato eliminato dal computer.";
+"manage.isSaved" = "La modifica è stata salvata.";
+"manage.readOnly" = "Il computer non ha ancora confermato una modifica precedente. Potrai modificare di nuovo appena lo farà. Controlla che Briglia sia acceso sul computer.";
+"manage.stopFailed" = "Il computer non è riuscito a interrompere l'attività. L'assistente non è stato eliminato.";
+"manage.restartFirst" = "Questo assistente usa ancora la versione precedente di Briglia. Spegnilo e riaccendilo sul computer, poi riprova.";
+"manage.stale" = "La chat o i dati dell'assistente sono cambiati. Riapri le impostazioni per controllarli.";
+"manage.failed" = "Non è cambiato nulla. Chiudi questa pagina e riprova.";
+"manage.edit" = "Modifica";
+"manage.saveFirst" = "Prima salva il nuovo nome o personaggio.";
+"manage.firstStays" = "%@ è il primo assistente di questo computer e non si può eliminare.";
+
+/* Open in Briglia */
+"File %d of %d" = "File %d di %d";
+"Add file to a chat" = "Aggiungi il file a una chat";
+"Separate connection" = "Collegamento separato";
+"Waiting for the chat list…" = "In attesa dell'elenco delle chat…";
+"Preparing the file…" = "Preparazione del file…";
+"The chat changed. The file wasn't added." = "La chat è cambiata. Il file non è stato aggiunto.";
+
+/* Rimuovi questo computer */
+"disconnect.remove" = "Rimuovi questo computer";
+"disconnect.thisComputer" = "questo computer";
+"disconnect.unavailable" = "Non è stato rimosso nulla. Non è stato possibile salvare la richiesta. Riprova.";
+"disconnect.choose" = "Cosa vuoi fare con le chat di %@?";
+"disconnect.impact" = "Questo iPhone si scollega da tutti e %1$d gli assistenti su %2$@.";
+"disconnect.impactOne" = "Questo iPhone si scollega dall'assistente su %@.";
+"disconnect.stays" = "Gli assistenti restano sul computer e continuano a lavorare.";
+"disconnect.staysOne" = "L'assistente resta sul computer e continua a lavorare.";
+"disconnect.away" = "In questo momento %@ non è raggiungibile. Se resta spento per più di una settimana, rimuovi questo iPhone anche in Briglia sul computer.";
+"disconnect.offline" = "Questo iPhone è offline. Collegalo prima a internet, oppure rimuovilo anche in Briglia sul computer.";
+"disconnect.keep" = "Conserva le chat per leggerle su questo iPhone";
+"disconnect.erase" = "Cancella le chat da questo iPhone";
+"disconnect.keepQuestion" = "Rimuovere %@ e conservare le chat?";
+"disconnect.eraseQuestion" = "Rimuovere %@ e cancellare le chat?";
+"disconnect.keepImpact" = "Potrai continuare a leggere queste chat su questo iPhone.";
+"disconnect.eraseImpact" = "Queste chat verranno cancellate definitivamente solo da questo iPhone. L'operazione è irreversibile.";
+"disconnect.confirmKeep" = "Rimuovi e conserva le chat";
+"disconnect.confirmErase" = "Rimuovi e cancella le chat";
+"disconnect.removing" = "Disconnessione da %@ in corso…";
+"disconnect.kept" = "Questo iPhone si è scollegato da %@. Puoi ancora leggere le chat qui.";
+"disconnect.erased" = "Questo iPhone si è scollegato da %@. Le chat sono state cancellate da questo iPhone.";
+"disconnect.unconfirmed" = "La rimozione di %@ non è ancora finita. Alcuni assistenti sono ancora collegati. Briglia la completerà automaticamente alla prossima apertura.";
+"%@ is off" = "%@ è spento";
+"%@ didn't start" = "%@ non si è avviato";
+"Messages wait until it's on again." = "I messaggi aspettano finché non torna attivo.";
+"Open Briglia on the computer and turn it on again." = "Apri Briglia sul computer e riaccendilo.";
+"This page updates once it's running." = "Questa pagina si aggiorna quando sarà attivo.";
+"Your computer can't be reached. This page updates when it's back." = "Il computer non è raggiungibile. Questa pagina si aggiorna quando torna.";
+"Your computer hasn't answered yet. It may be off or asleep. This page updates when it answers." = "Il computer non ha ancora risposto. Potrebbe essere spento o in stop. Questa pagina si aggiorna quando risponde.";
+"If it's still on your computer, scan a new code there to connect it again." = "Se è ancora sul computer, inquadra lì un nuovo codice per collegarlo di nuovo.";
+"Open iPhone Settings" = "Apri le Impostazioni dell'iPhone";
+"To disconnect this iPhone from a computer, tap “%@” in Settings." = "Per scollegare questo iPhone da un computer, tocca “%@” in Impostazioni.";
+"Update Briglia for Mac on this computer first. If it's already up to date, restart the computer." = "Prima aggiorna Briglia per Mac su questo computer. Se è già aggiornato, riavvia il computer.";
+"Update Briglia on this computer first." = "Prima aggiorna Briglia su questo computer.";
+"The computer can't change its assistants just now. Check Briglia there." = "Al momento il computer non può modificare gli assistenti. Controlla Briglia sul computer.";
+"The computer hasn't answered yet." = "Il computer non ha ancora risposto.";
+"ended.remove" = "Questo computer non accetta più questo iPhone. Per collegarlo di nuovo, prima tocca “%1$@” nelle impostazioni di %2$@, poi inquadra il codice che mostra il computer.";
+"ended.forget" = "Questo computer non accetta più questo iPhone. Per collegarlo di nuovo, prima tocca “%1$@” in Impostazioni, alla voce “%2$@”, poi inquadra il codice che mostra il computer.";
+"The computer hasn't confirmed an earlier change yet. Check that Briglia is on there." = "Il computer non ha ancora confermato una modifica precedente. Controlla che Briglia sia acceso sul computer.";
+"Finish the recording first." = "Prima termina la registrazione.";
+"This needs %@, which is off." = "Serve %@, che ora è spento.";
+"This needs %@, which can't be reached just now." = "Serve %@, che ora non è raggiungibile.";
+
+/* The day between the messages (build 8). */
+"Yesterday" = "Ieri";

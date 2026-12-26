@@ -217,21 +217,139 @@ struct FilePushEnrollmentStore: PushEnrollmentStore {
 /// What the compiler enforces, and no more: its initializer and the member
 /// that calls it are both `fileprivate`, so no code outside this file can
 /// make one around another closure or call one. The live link makes the one
-/// it attaches with `toHost(of:)` (the app's only call of the host's
-/// `setPushToken`), `PushCenter` only passes it on, and only `PushEnrollment`
-/// (`announce`) calls it. It does not authenticate an address, and it does
+/// it attaches with `toHost(of:)` or its application's group. Both use
+/// `destination` for the only call of the host's `setPushToken`.
+/// `PushCenter` only passes it on. It does not authenticate an address, and it does
 /// not stop code in this file or in the host from changing one.
 struct PushAddressSink: Sendable {
     fileprivate let handToHost: @Sendable (PushToken?) -> Void
+    fileprivate let group: PushHosts?
 
-    fileprivate init(_ handToHost: @escaping @Sendable (PushToken?) -> Void) {
-        self.handToHost = handToHost
+    fileprivate init(group: PushHosts? = nil, _ send: @escaping @Sendable (PushToken?) -> Void) {
+        self.group = group
+        self.handToHost = send
     }
 
-    /// The live link's host, through its front (after the host's start and
-    /// everything asked before).
-    static func toHost(of front: ChatFront) -> PushAddressSink {
+    /// The standalone link follows its host across pairings, as before.
+    static func toHost(of front: ChatFront) -> Self {
+        destination(PushDestination(front, scope: nil))
+    }
+
+    private static func destination(_ front: PushDestination) -> Self {
         PushAddressSink { token in front.onHost { host in await host.setPushToken(token) } }
+    }
+
+    fileprivate init(hosts: PushHosts) {
+        self.init(group: hosts) { Self.distribute($0, to: hosts, newcomersOnly: false) }
+    }
+
+    fileprivate func replay(_ token: PushToken?) {
+        if let group { Self.distribute(token, to: group, newcomersOnly: true) }
+    }
+
+    private static func distribute(_ token: PushToken?, to group: PushHosts, newcomersOnly: Bool) {
+        group.visit(newcomersOnly: newcomersOnly) { target in
+            // Withdraw even if the host has already changed pairing before
+            // the front learns about it. Never cancel a queued withdrawal.
+            if token == nil { target.invalidate() }
+            let sink = token == nil ? toHost(of: target.front) : destination(target)
+            sink.handToHost(token)
+        }
+    }
+
+    fileprivate func clear(_ front: ChatFront) {
+        Self.toHost(of: front).handToHost(nil)
+    }
+}
+
+/// One place in the front's ordered queue. Only the latest undelivered
+/// operation can hold an address. Older queue entries keep just their IDs.
+/// Check the host's own pairing in the same actor turn as the handoff.
+private final class PushDestination: @unchecked Sendable {
+    let front: ChatFront
+    let scope: ChatScope?
+    private let lock = NSLock()
+    private typealias Work = @Sendable (isolated PhoneHost) async -> Void
+    private var pending: (id: UUID, work: Work)?
+
+    init(_ front: ChatFront, scope: ChatScope?) {
+        self.front = front
+        self.scope = scope
+    }
+
+    func invalidate() { lock.withLock { pending = nil } }
+
+    func onHost(_ work: @escaping @Sendable (isolated PhoneHost) async -> Void) {
+        let id = UUID()
+        lock.withLock { pending = (id, work) }
+        front.onHost { [self] host in await deliver(id, on: host) }
+    }
+
+    private func deliver(_ id: UUID, on host: isolated PhoneHost) async {
+        let matches: Bool
+        if let scope {
+            let current = host.snapshot()
+            matches = current.phase == .paired && current.scope == scope && !current.indeterminate
+                && current.device == scope.device && current.assistant == scope.assistant
+        } else {
+            matches = true
+        }
+        let work = lock.withLock { () -> Work? in
+            guard pending?.id == id else { return nil }
+            defer { pending = nil }
+            return matches ? pending?.work : nil
+        }
+        if let work { await work(host) }
+    }
+}
+
+/// One application's live fronts. Membership can change on the main actor
+/// while enrollment is suspended. No address is kept for replay here.
+/// The lock orders removal, publication and first delivery. It is never
+/// held across an await or while running any host operation.
+final class PushHosts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var members: [ObjectIdentifier: PushDestination] = [:]
+    private var joining: Set<ObjectIdentifier> = []
+
+    var sink: PushAddressSink { .init(hosts: self) }
+
+    /// True asks enrollment to offer its current value on its own actor.
+    /// Removal invalidates queued delivery immediately. Clearing the host
+    /// goes through the same serial queue, ahead of any later admission.
+    @MainActor
+    func update(_ front: ChatFront, scope: ChatScope?) -> Bool {
+        let id = ObjectIdentifier(front.host)
+        return lock.withLock {
+            if let previous = members[id] {
+                guard previous.front === front, previous.scope != scope else { return false }
+                previous.invalidate()
+                members[id] = nil
+                joining.remove(id)
+                // A wipe changes the queue's scope, not the registration
+                // for this pairing. Keep its exact request and retry state.
+                if scope == nil || previous.scope?.device != scope?.device || previous.scope?.assistant != scope?.assistant {
+                    sink.clear(front)
+                }
+            }
+            guard let scope else { return false }
+            members[id] = PushDestination(front, scope: scope)
+            joining.insert(id)
+            return true
+        }
+    }
+
+    fileprivate func visit(newcomersOnly: Bool, _ send: (PushDestination) -> Void) {
+        lock.withLock {
+            if newcomersOnly {
+                for id in joining {
+                    if let member = members[id] { send(member) }
+                }
+            } else {
+                for member in members.values { send(member) }
+            }
+            joining.removeAll()
+        }
     }
 }
 
@@ -286,6 +404,7 @@ actor PushEnrollment {
     private let store: any PushEnrollmentStore
     private let now: @Sendable () -> Date
     private let publish: @Sendable (PushToken?) -> Void
+    private let hosts: PushHosts?
     private let tokenGone: @Sendable () -> Void
 
     private var token: String?
@@ -294,12 +413,32 @@ actor PushEnrollment {
     private(set) var phase: Phase = .noToken
     private var failures = 0
     private var generation = 0
+    private var lastTokenOrder = 0
     /// (Codex round 1, R2) a nonce that came while `/register` was under way
     /// (the background push can beat the 202): for that generation, at that time.
     private var earlyNonce: (nonce: String, generation: Int, at: Date)?
-    /// (Codex round 1, R3) tokens called dead in this run, whatever the store
-    /// could write; and the 410s in a row of the current token.
-    private var deadTokens: Set<String> = []
+    /// The store has one record. After retiring two different addresses
+    /// in a run, decline all further live record reuse instead of keeping
+    /// a growing history of old tokens. Tombstone waits still apply.
+    private enum RetiredTokens {
+        case none, one(Int), all
+
+        // A process-local hash suffices. A collision can only cause a
+        // fresh registration. Never keep the retired device bytes.
+        func contains(_ token: String) -> Bool {
+            switch self {
+            case .none: return false
+            case .one(let hash): return hash == token.hashValue
+            case .all: return true
+            }
+        }
+
+        mutating func insert(_ token: String) {
+            guard !contains(token) else { return }
+            if case .none = self { self = .one(token.hashValue) } else { self = .all }
+        }
+    }
+    private var deadTokens = RetiredTokens.none
     private var strikes = 0
     /// For the tests: how often each thing happened.
     private(set) var counted: [String: Int] = [:]
@@ -312,14 +451,27 @@ actor PushEnrollment {
         self.store = store
         self.now = now
         self.publish = publish
+        self.hosts = nil
         self.tokenGone = tokenGone
     }
 
     /// The app's: the push address goes only to the live link's sink.
     init(service: PushService, worker: any PushWorker, store: any PushEnrollmentStore,
          now: @escaping @Sendable () -> Date, sink: PushAddressSink, tokenGone: @escaping @Sendable () -> Void = {}) {
-        self.init(service: service, worker: worker, store: store, now: now,
-                  publish: { token in sink.handToHost(token) }, tokenGone: tokenGone)
+        self.service = service
+        self.worker = worker
+        self.store = store
+        self.now = now
+        self.publish = sink.handToHost
+        self.hosts = sink.group
+        self.tokenGone = tokenGone
+    }
+
+    /// A delayed join request carries no snapshot, address or recipient.
+    /// A concurrent announcement already included all then-current joins.
+    func refreshHosts() {
+        guard let hosts else { return }
+        hosts.sink.replay(offered)
     }
 
     /// The push address handed on last (nil: none). (Codex round 1, R4) An
@@ -334,7 +486,13 @@ actor PushEnrollment {
     var wantsAppleToken: Bool { token == nil || phase == .awaitingAppleToken }
 
     /// Apple's token, as it comes at every launch (and when it changes).
-    func tokenArrived(_ deviceToken: Data) async {
+    func tokenArrived(_ deviceToken: Data, order: Int? = nil) async {
+        // Delegate callbacks are ordered on main, their tasks may arrive
+        // here out of order. Never let a delayed callback rotate us back.
+        if let order {
+            guard order > lastTokenOrder else { return }
+            lastTokenOrder = order
+        }
         guard let hex = Self.hex(deviceToken) else {
             counted["badToken", default: 0] += 1
             return
@@ -349,6 +507,7 @@ actor PushEnrollment {
             await tick()
             return
         }
+        if let record { deadTokens.insert(record.token) }
         token = hex
         generation += 1
         failures = 0
@@ -410,7 +569,8 @@ actor PushEnrollment {
     /// The Worker's nonce, from a background push. True: it gave this
     /// phone a capability.
     @discardableResult
-    func nonceArrived(_ nonce: String) async -> Bool {
+    func nonceArrived(_ nonce: String, tokenOrder: Int? = nil) async -> Bool {
+        if let tokenOrder, tokenOrder != lastTokenOrder { return false }
         guard Self.base64url(nonce, maximum: Self.maximumNonce) else {
             counted["nonceIgnored", default: 0] += 1
             return false
@@ -526,6 +686,7 @@ actor PushEnrollment {
     /// tick, after every awaited answer, and when the offer is read.
     private func withdrawIfExpired(_ at: Date) {
         guard let held = record, held.expires <= at else { return }
+        deadTokens.insert(held.token)
         record = nil
         counted["expired", default: 0] += 1
         announce()

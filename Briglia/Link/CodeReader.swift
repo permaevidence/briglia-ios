@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 
 /// The camera's side of the scanner: it looks at frames for the pairing
@@ -29,8 +30,8 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     private var onCode: (String) -> Void
     private var onRefused: () -> Void
     private var ended = false
-    /// On `queue`: the code handed on last, and how many frames came since.
-    private var last: String?
+    /// On `queue`: a digest for duplicate suppression, never the last code.
+    private var last: SHA256.Digest?
     private var frames = 0
     private var stopped = false
     /// One look in this many frames (a few looks a second are enough).
@@ -86,6 +87,7 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         lock.unlock()
         queue.async { [self] in
             stopped = true
+            last = nil
             if session.isRunning { session.stopRunning() }
         }
     }
@@ -109,8 +111,9 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             return
         }
         frames = 0
-        guard code != last else { return }
-        last = code
+        let fingerprint = SHA256.hash(data: Data(code.utf8))
+        guard fingerprint != last else { return }
+        last = fingerprint
         tell { onCode, _ in onCode(code) }
     }
 

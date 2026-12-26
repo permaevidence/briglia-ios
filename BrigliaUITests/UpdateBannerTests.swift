@@ -33,7 +33,7 @@ final class UpdateBannerTests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 4))
         XCTAssertTrue(alert.staticTexts["Updates Briglia and Briglia for Mac on your computer."].exists)
         alert.buttons["Update"].tap()
-        wait(banner, label: "Will finish when Bree is free.")
+        wait(banner, label: "The update will finish when Bree is free.")
         XCTAssertFalse(close.exists)
         wait(banner, label: "Updating Briglia…")
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action)
@@ -52,7 +52,7 @@ final class UpdateBannerTests: XCTestCase {
         let alert = app.alerts["Cancel the update?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 4))
         alert.buttons["Keep"].tap()
-        wait(banner, label: "Will finish when Bree is free.")
+        wait(banner, label: "The update will finish when Bree is free.")
         action.tap()
         alert.buttons["Cancel update"].tap()
         wait(banner, label: "The update was cancelled.")
@@ -140,7 +140,11 @@ final class UpdateBannerTests: XCTestCase {
     }
 
     private func checkScroll(pinned: Bool) throws {
-        var extra = ["-demoLongHistory", "14", "-demoNumberedRows", "YES", "-demoUpdateAfter", "6"]
+        // The bar comes long after the first look is over. At 6 seconds it
+        // could come in the middle of it, on a slow Mac, and a chat at its end
+        // is away from it for a frame until it is taken back. The looks after
+        // the bar came and after it went still have to find the chat in place.
+        var extra = ["-demoLongHistory", "14", "-demoNumberedRows", "YES", "-demoUpdateAfter", "12"]
         if !pinned { extra += ["-scrollTo", "95"] }
         launch("offer-managed", extra: extra)
         let row = app.staticTexts[pinned ? "History row 134" : "History row 99"]
@@ -162,9 +166,51 @@ final class UpdateBannerTests: XCTestCase {
             }
         }
         try verify()
-        XCTAssertTrue(banner.waitForExistence(timeout: 10))
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
         try verify()
         close.tap()
         try verify()
+    }
+
+    /// The bar takes the lines its sentence needs. The very largest text
+    /// still leaves room for the chat.
+    func testTheLongestSentenceIsWholeAndLeavesRoomForTheChat() {
+        let sentence = "L'aggiornamento si completerà quando Contabilità e documenti di tutta la casa avrà finito il lavoro in corso."
+        launch("waiting", italian: true, extra: ["-computers", "longest"])
+        wait(banner, label: sentence)
+        // Two lines, the most there were before, fit in the least height, 44.
+        XCTAssertGreaterThan(banner.frame.height, 47)
+        app.terminate()
+        launch("waiting", italian: true, extra: ["-computers", "longest", "-UIPreferredContentSizeCategoryName",
+                                                 "UICTContentSizeCategoryAccessibilityXXXL"])
+        wait(banner, label: sentence)
+        let below = ["composer.text", "chat.ai"].map { app.descendants(matching: .any).matching(identifier: $0).firstMatch }
+            .filter(\.exists).map(\.frame.minY)
+        XCTAssertGreaterThan((below.min() ?? 0) - banner.frame.maxY, 150)
+    }
+
+    /// From the offer to the longer sentence of the update that waits, and
+    /// to the short one while it is installed.
+    func testBannerGrowsAndShrinksWhileReading() throws {
+        launch("offer-managed", italian: true, extra: ["-demoLongHistory", "14", "-demoNumberedRows", "YES", "-scrollTo", "95",
+                                                       "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXL"])
+        let row = app.staticTexts["History row 98"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.8)
+        let y = row.frame.minY
+        var heights = [banner.frame.height]
+        action.tap()
+        let install = app.alerts["Aggiornare Briglia?"].buttons["Aggiorna"]
+        XCTAssertTrue(install.waitForExistence(timeout: 4))
+        install.tap()
+        for sentence in ["L'aggiornamento si completerà quando Bree avrà finito il lavoro in corso.", "Aggiornamento di Briglia…"] {
+            wait(banner, label: sentence)
+            Thread.sleep(forTimeInterval: 0.65)
+            heights.append(banner.frame.height)
+            XCTAssertEqual(row.frame.minY, y, accuracy: 2)
+            XCTAssertEqual(scrollFields(probe.label)["atBottom"], "false")
+        }
+        XCTAssertGreaterThan(heights[1], heights[0] + 10)
+        XCTAssertGreaterThan(heights[1], heights[2] + 10)
     }
 }

@@ -1,6 +1,9 @@
 import BrigliaLink
 import Foundation
 import XCTest
+#if BRIGLIA_MODEL_TESTS
+import PeerCore
+#endif
 
 // The laboratory of the link layer's tests: a clock the test moves, stores
 // that can be made to fail, and a world with a relay and an assistant in
@@ -69,6 +72,14 @@ final class MemoryKeyStore: PhoneKeyStore, @unchecked Sendable {
         defer { lock.unlock() }
         if unreadable { return .unreadable }
         return key.map { .value($0) } ?? .absent
+    }
+
+    func delete() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if failing { throw TestFailure.injected }
+        key = nil
+        unreadable = false
     }
 
     func save(_ key: LinkSecretKey) throws {

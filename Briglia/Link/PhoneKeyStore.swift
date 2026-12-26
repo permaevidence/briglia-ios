@@ -8,6 +8,8 @@ protocol PhoneKeyStore: AnyObject {
     func load() -> Stored<LinkSecretKey>
     /// Durable when it returns.
     func save(_ key: LinkSecretKey) throws
+    /// Also one that can't be read. Nothing to delete is no failure.
+    func delete() throws
 }
 
 /// The key in the iOS Keychain: this device only, readable after the first
@@ -48,6 +50,11 @@ final class KeychainPhoneKeyStore: PhoneKeyStore {
             return .unreadable
         }
         return .value(key)
+    }
+
+    func delete() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status) }
     }
 
     func save(_ key: LinkSecretKey) throws {

@@ -498,12 +498,13 @@ enum RemoteMapping {
     /// (QA-fix round, Q3 option A) the computer's refusal of a server or
     /// OpenCode while it has no OpenAI key for voice and images. It sends
     /// no code of its own for it (code `refused`, one line: its menu's
-    /// sentence, `MenuWorkflow.activationBlocked` at the CLI's 9ed790d5, in
-    /// English or Italian), so exactly these sentences are matched; any other
-    /// refusal is shown as it came. tools/cli-wording-check.sh fails when the
-    /// CLI's sentences are no longer these (a distinct code is CLI
-    /// follow-up C7).
+    /// sentence, `MenuWorkflow.activationBlocked`, in English or Italian),
+    /// so exactly these sentences are matched; any other refusal is shown as
+    /// it came. "This lane" is what computers up to 0.2.86 say.
+    /// tools/cli-wording-check.sh fails when the CLI says one that is not
+    /// here (a distinct code is CLI follow-up C7).
     static let openAIKeyRefusals = [
+        "This AI provider needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
         "This lane needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
         "Questo fornitore richiede una chiave API di OpenAI (Briglia la usa per leggere le pagine web). Aggiungi prima la chiave, poi sceglilo.",
     ]
@@ -513,6 +514,53 @@ enum RemoteMapping {
     static func refusalText(_ ask: RemoteDesk.Ask, code: String, lines: [String]) -> String? {
         guard case .route = ask, code == "refused", lines.count == 1, openAIKeyRefusals.contains(lines[0]) else { return nil }
         return L("Your computer needs its OpenAI key for voice and images before it can use this. Add it on the computer, in briglia menu.")
+    }
+
+    // MARK: ChatGPT: one account for the computer, one choice per assistant
+
+    /// Said above ChatGPT's pages when the computer has several assistants:
+    /// they share the account, a sign-in or "Use it" switches only the
+    /// assistant on the screen, and a sign-out ends it for all.
+    static func chatGPTSharing(_ reach: SettingsReach, assistant: String) -> String {
+        String(format: L("All assistants on %1$@ share one ChatGPT account. Signing in or choosing it here changes only %2$@. Signing out affects every assistant that uses it."),
+               reach.computer, assistant)
+    }
+
+    /// The computer refuses to sign out the login the assistant works with.
+    static func mustSwitchBeforeSigningOut(_ login: RemoteState.Login) -> Bool {
+        login.selected && login.login == "signed_in"
+    }
+
+    /// The phone signs in with the account the computer has saved; another
+    /// one is chosen on the computer, which names the assistants it affects.
+    static func hasSavedChatGPTAccount(_ logins: [RemoteState.Login]) -> Bool {
+        logins.contains { $0.route == "official" }
+    }
+
+    /// The ChatGPT page's words for a sign-in that failed for a reason the
+    /// computer's code does not name; nil: the general words.
+    static func signInFailure(_ ask: RemoteDesk.Ask, code: String, accountSaved: Bool) -> String? {
+        guard case .provider(let request) = ask, case .signIn(let action, _, _) = request.kind,
+              code == "refused" || code == "error" else { return nil }
+        switch action {
+        case "start":
+            return L("The sign-in could not be started from here. Try again, or sign in to ChatGPT in Briglia on the computer.")
+        case "finish" where accountSaved:
+            return L("The sign-in did not work. If you used a different ChatGPT account, change it first in Briglia on the computer, then try again.")
+        default:
+            return nil
+        }
+    }
+
+    /// What the question before removing a provider or signing out says.
+    static func removalConsequence(_ kind: ProviderAsk.Kind, reach: SettingsReach?) -> String {
+        switch kind {
+        case .signIn, .computerLogin:
+            guard let reach else { return L("This sign-in is removed from your computer. To use it again, you sign in again.") }
+            return String(format: L("This sign-in is removed from %@. Assistants that use it stop answering until you sign in again or choose another AI for them."), reach.computer)
+        default:
+            return L("If it is the provider in use, your computer switches to another one in the same step.")
+        }
     }
 
     /// (QA-fix round, Q1) after a key was saved: use that provider now, or

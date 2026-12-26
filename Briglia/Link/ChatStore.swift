@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 import SQLite3
 
@@ -150,6 +151,9 @@ struct ChatRow: Equatable, Sendable {
 
     /// `code` of a row that never was in the link's file.
     static let unsent = "unsent"
+    /// `code` of a file whose upload didn't finish, and of the text that
+    /// belongs to it: neither left the phone, and the text isn't offered alone.
+    static let notUploaded = "not_uploaded"
     /// `code` of an unknown row the assistant called uncertain.
     static let uncertain = "uncertain"
 }
@@ -167,6 +171,7 @@ protocol UpdateRequestStore {
 /// throws; a write that threw may or may not have reached the disk, and the
 /// caller treats it as not done.
 protocol ChatStore: AnyObject {
+    var assistantOperations: (any AssistantOperationStore)? { get }
     var updateRequests: any UpdateRequestStore { get }
     /// The rows of an assistant's chats (every pairing the store holds),
     /// in the order they were added.
@@ -248,7 +253,8 @@ protocol ChatStore: AnyObject {
 ///
 /// Not done yet, because it needs the company's identifiers: the database
 /// in the App Group container, where the notification extension can write.
-final class SQLiteChatStore: ChatStore, UpdateRequestStore {
+final class SQLiteChatStore: ChatStore, UpdateRequestStore, AssistantOperationStore {
+    var assistantOperations: (any AssistantOperationStore)? { self }
     var updateRequests: any UpdateRequestStore { self }
     /// SQLite said no: `code` is **its** result code, and nothing else is
     /// ever put there.
@@ -282,13 +288,17 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private let clock: any LinkClock
+    private let slot: LinkSlot
+    private let preparing: Bool
     private enum UpdateError: Error { case wrongScope, allProtected }
     private static let updateLimit = 256
     private static let updateLifetime: Int64 = 14 * 86_400_000
 
-    init(url: URL, clock: any LinkClock = SystemLinkClock()) {
+    init(url: URL, clock: any LinkClock = SystemLinkClock(), slot: LinkSlot = .legacy, preparing: Bool = false) {
         self.url = url
         self.clock = clock
+        self.slot = slot
+        self.preparing = preparing
     }
 
     deinit {
@@ -300,10 +310,67 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
         database = nil
     }
 
+    // The writer and the check for an interrupted upgrade use the same DDL.
+    private enum Schema {
+        static let rows = """
+            CREATE TABLE rows (
+                position INTEGER PRIMARY KEY AUTOINCREMENT,
+                assistant TEXT NOT NULL,
+                device TEXT NOT NULL,
+                wipe INTEGER NOT NULL,
+                local_id TEXT NOT NULL UNIQUE,
+                direction TEXT NOT NULL,
+                number INTEGER,
+                item_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL,
+                sent_at INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                code TEXT
+            )
+            """
+        // An entry's number is its own within one stream: the
+        // assistant's, in one pairing, in one wipe generation.
+        static let incoming = "CREATE UNIQUE INDEX rows_incoming ON rows (assistant, device, wipe, number) WHERE number IS NOT NULL"
+        static let item = "CREATE INDEX rows_item ON rows (assistant, item_id)"
+        static let chats = "CREATE TABLE chats (assistant TEXT PRIMARY KEY, name TEXT NOT NULL, used INTEGER NOT NULL)"
+        static let duties = "CREATE TABLE duties (assistant TEXT PRIMARY KEY)"
+        static let purges = "CREATE TABLE purges (assistant TEXT PRIMARY KEY, wipe INTEGER NOT NULL)"
+        static let slot = "CREATE TABLE link_slot (id TEXT PRIMARY KEY, device TEXT)"
+        static let digestColumns = "(digest TEXT PRIMARY KEY) WITHOUT ROWID"
+        static let digests = "CREATE TABLE update_requests \(digestColumns)"
+        static let requests = """
+            CREATE TABLE update_requests (
+                digest TEXT PRIMARY KEY, assistant TEXT NOT NULL, device TEXT NOT NULL, wipe INTEGER NOT NULL,
+                created INTEGER NOT NULL, request INTEGER NOT NULL, reply INTEGER
+            )
+            """
+        static let scope = "CREATE INDEX update_scope ON update_requests (assistant, device, wipe)"
+        static let operations = """
+            CREATE TABLE assistant_operations (
+                assistant TEXT NOT NULL, device TEXT NOT NULL, wipe INTEGER NOT NULL,
+                pairing INTEGER NOT NULL, journal TEXT NOT NULL,
+                PRIMARY KEY (assistant, device, wipe, pairing)
+            ) WITHOUT ROWID
+            """
+        static let binding = """
+            CREATE TABLE assistant_binding (
+                assistant TEXT NOT NULL PRIMARY KEY, device TEXT NOT NULL, computer TEXT NOT NULL, identity TEXT NOT NULL
+            ) WITHOUT ROWID
+            """
+    }
+
+    #if canImport(XCTest)
+    /// Only on this fixture's opening connection, inside the DDL transaction.
+    var didCreateAssistantTable: ((OpaquePointer) throws -> Void)?
+    #endif
+
     private func opened() throws -> OpaquePointer {
         if let database { return database }
         var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let create = slot == .legacy || preparing
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0)
         guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
             let code = handle.map { sqlite3_errcode($0) } ?? SQLITE_CANTOPEN
             if let handle { sqlite3_close_v2(handle) }
@@ -317,32 +384,35 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
             }
             let tables = try whole("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'rows'", on: handle)
             let layout = try whole("PRAGMA user_version", on: handle)
+            // Only a new additional database gets a binding. Never
+            // adopt a database copied from another slot (even an empty
+            // one), or reinitialize a truncated committed database.
+            if slot == .legacy {
+                guard try whole("SELECT count(*) FROM sqlite_master WHERE name = 'link_slot' COLLATE NOCASE", on: handle) == 0 else {
+                    throw LinkSlotFactory.Failure.inconsistentSlot
+                }
+            } else if tables != 0 {
+                guard layout == Self.layout,
+                      try whole("SELECT count(*) FROM link_slot", on: handle) == 1,
+                      try whole("SELECT count(*) FROM link_slot WHERE id = '\(slot.id)'", on: handle) == 1 else {
+                    throw LinkSlotFactory.Failure.inconsistentSlot
+                }
+            }
             if tables == 0 {
+                guard create, layout == 0, try whole("SELECT count(*) FROM sqlite_master", on: handle) == 0 else {
+                    throw LinkSlotFactory.Failure.inconsistentSlot
+                }
                 try execute("BEGIN IMMEDIATE", on: handle)
-                try execute("""
-                    CREATE TABLE rows (
-                        position INTEGER PRIMARY KEY AUTOINCREMENT,
-                        assistant TEXT NOT NULL,
-                        device TEXT NOT NULL,
-                        wipe INTEGER NOT NULL,
-                        local_id TEXT NOT NULL UNIQUE,
-                        direction TEXT NOT NULL,
-                        number INTEGER,
-                        item_id TEXT NOT NULL,
-                        role TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        body TEXT NOT NULL,
-                        sent_at INTEGER NOT NULL,
-                        state TEXT NOT NULL,
-                        code TEXT
-                    )
-                    """, on: handle)
-                // An entry's number is its own within one stream: the
-                // assistant's, in one pairing, in one wipe generation.
-                try execute("CREATE UNIQUE INDEX rows_incoming ON rows (assistant, device, wipe, number) WHERE number IS NOT NULL", on: handle)
-                try execute("CREATE INDEX rows_item ON rows (assistant, item_id)", on: handle)
+                try execute(Schema.rows, on: handle)
+                try execute(Schema.incoming, on: handle)
+                try execute(Schema.item, on: handle)
                 try createRegistry(on: handle)
                 try createPurges(on: handle)
+                if slot != .legacy {
+                    // The ID is a fixed prefix and a lowercase hex digest.
+                    try execute(Schema.slot, on: handle)
+                    try execute("INSERT INTO link_slot (id) VALUES ('\(slot.id)')", on: handle)
+                }
                 try execute("PRAGMA user_version = \(SQLiteChatStore.layout)", on: handle)
                 try execute("COMMIT", on: handle)
             } else if layout == 2 || layout == 3 {
@@ -357,7 +427,7 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
             } else if layout != SQLiteChatStore.layout {
                 throw UnknownLayout(layout: layout)
             }
-            try openUpdates(on: handle)
+            try completeLayout(on: handle)
         } catch {
             sqlite3_close_v2(handle)
             throw error
@@ -366,37 +436,131 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
         return handle
     }
 
-    /// Opening SQLite can precede reading the pairing key. Leave the import
-    /// pending until the host can supply the validated link file and scope.
-    private func openUpdates(on handle: OpaquePointer) throws {
-        if try whole("SELECT count(*) FROM pragma_table_info('update_requests') WHERE name = 'assistant'", on: handle) == 0 {
-            try execute("BEGIN IMMEDIATE", on: handle)
-            // Preserve the digest-only table from the earlier build-7 draft.
-            try execute("CREATE TABLE IF NOT EXISTS update_requests (digest TEXT PRIMARY KEY) WITHOUT ROWID", on: handle)
-            try execute("ALTER TABLE update_requests RENAME TO update_import", on: handle)
-            try execute("""
-                CREATE TABLE update_requests (
-                    digest TEXT PRIMARY KEY, assistant TEXT NOT NULL, device TEXT NOT NULL, wipe INTEGER NOT NULL,
-                    created INTEGER NOT NULL, request INTEGER NOT NULL, reply INTEGER
-                )
-                """, on: handle)
-            try execute("CREATE INDEX update_scope ON update_requests (assistant, device, wipe)", on: handle)
-            try execute("COMMIT", on: handle)
+    /// Only for additional slots. The public half of the device key is
+    /// recorded before the corresponding pairing request can leave.
+    func recordDevice(_ device: String) throws {
+        guard slot != .legacy,
+              try perform("UPDATE link_slot SET device = ? WHERE id = ?", [.text(device), .text(slot.id)], step: "device") == 1 else {
+            throw LinkSlotFactory.Failure.inconsistentSlot
         }
+    }
+
+    func matchesDevice(_ device: String) throws -> Bool {
+        let statement = try prepared("SELECT device FROM link_slot WHERE id = ?", [.text(slot.id)])
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW && Self.text(statement, 0) == device
+    }
+
+    /// IF NOT EXISTS also succeeds for a view or a table with the wrong
+    /// key. Compare the writer's tokens, allowing differences in spacing.
+    /// Only our own DDL can be returned for execution.
+    private func additions(on handle: OpaquePointer) throws -> [String] {
+        func tokens(_ sql: String) -> [Substring] {
+            sql.replacingOccurrences(of: "(", with: " ( ")
+                .replacingOccurrences(of: ")", with: " ) ")
+                .replacingOccurrences(of: ",", with: " , ")
+                .split(whereSeparator: { $0.isWhitespace })
+        }
+
+        guard try whole("PRAGMA user_version", on: handle) == Self.layout else { throw LinkSlotFactory.Failure.inconsistentSlot }
+        let statement = try prepared("""
+            SELECT type, name, tbl_name, sql FROM main.sqlite_master
+            WHERE name NOT GLOB 'sqlite_*' OR name = 'sqlite_sequence'
+            """, [], on: handle)
+        defer { sqlite3_finalize(statement) }
+        var objects: [String: [Substring]] = [:]
+        let indexes = ["rows_incoming": "rows", "rows_item": "rows", "update_scope": "update_requests"]
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { break }
+            guard code == SQLITE_ROW else { throw Failure(step: "schema", code: code) }
+            guard let type = Self.text(statement, 0), let name = Self.text(statement, 1),
+                  let owner = Self.text(statement, 2), let sql = Self.text(statement, 3),
+                  sql.utf8.allSatisfy({ $0 < 128 }), objects[name] == nil,
+                  (type == "table" && owner == name) || (type == "index" && indexes[name] == owner) else {
+                throw LinkSlotFactory.Failure.inconsistentSlot
+            }
+            objects[name] = tokens(sql)
+        }
+        var required = [
+            "rows": Schema.rows, "rows_incoming": Schema.incoming, "rows_item": Schema.item,
+            "sqlite_sequence": "CREATE TABLE sqlite_sequence(name,seq)",
+            "chats": Schema.chats, "duties": Schema.duties, "purges": Schema.purges
+        ]
+        if slot != .legacy { required["link_slot"] = Schema.slot }
+        for (name, sql) in required {
+            guard objects.removeValue(forKey: name) == tokens(sql) else { throw LinkSlotFactory.Failure.inconsistentSlot }
+        }
+
+        var pending: [String] = []
+        let requests = objects.removeValue(forKey: "update_requests")
+        if requests == tokens(Schema.requests) {
+            guard objects.removeValue(forKey: "update_scope") == tokens(Schema.scope) else {
+                throw LinkSlotFactory.Failure.inconsistentSlot
+            }
+            // SQLite quotes the new name on ALTER TABLE RENAME.
+            if let staging = objects.removeValue(forKey: "update_import") {
+                guard staging == tokens("CREATE TABLE \"update_import\" \(Schema.digestColumns)") ||
+                        staging == tokens("CREATE TABLE update_import \(Schema.digestColumns)") else {
+                    throw LinkSlotFactory.Failure.inconsistentSlot
+                }
+            }
+        } else {
+            // Pre-build-7 or the digest-only draft. Leave import pending
+            // until the host supplies the validated link file and scope.
+            guard requests == nil || requests == tokens(Schema.digests) ||
+                    requests == tokens("CREATE TABLE \"update_requests\" \(Schema.digestColumns)") else {
+                throw LinkSlotFactory.Failure.inconsistentSlot
+            }
+            if requests == nil { pending.append(Schema.digests) }
+            pending += ["ALTER TABLE update_requests RENAME TO update_import", Schema.requests, Schema.scope]
+        }
+        for (name, sql) in [("assistant_operations", Schema.operations), ("assistant_binding", Schema.binding)] {
+            if let existing = objects.removeValue(forKey: name) {
+                guard existing == tokens(sql) else { throw LinkSlotFactory.Failure.inconsistentSlot }
+            } else {
+                pending.append(sql)
+            }
+        }
+        guard objects.isEmpty else { throw LinkSlotFactory.Failure.inconsistentSlot }
+        return pending
+    }
+
+    private func completeLayout(on handle: OpaquePointer) throws {
+        // Most opens need no writer. If anything is missing, check again
+        // under the writer lock and publish all additions in one commit.
+        if try !additions(on: handle).isEmpty {
+            try atomically(on: handle) {
+                try apply(additions(on: handle), on: handle)
+            }
+        }
+        // Never age out a receipt on the way to a failed schema commit.
         let cutoff = clock.now().milliseconds - Self.updateLifetime
-        try execute("DELETE FROM update_requests WHERE reply = 0 AND created < \(cutoff)", on: handle)
+        let expired = "reply = 0 AND created < \(cutoff)"
+        if try whole("SELECT EXISTS(SELECT 1 FROM update_requests WHERE \(expired))", on: handle) != 0 {
+            try execute("DELETE FROM update_requests WHERE \(expired)", on: handle)
+        }
+    }
+
+    private func apply(_ statements: [String], on handle: OpaquePointer) throws {
+        for sql in statements {
+            try execute(sql, on: handle)
+            #if canImport(XCTest)
+            if sql == Schema.operations || sql == Schema.binding { try didCreateAssistantTable?(handle) }
+            #endif
+        }
     }
 
     /// The tables beside the rows: the assistants a chat is kept of, and
     /// the chats the user asked to delete and that are not erased yet.
     private func createRegistry(on handle: OpaquePointer) throws {
-        try execute("CREATE TABLE chats (assistant TEXT PRIMARY KEY, name TEXT NOT NULL, used INTEGER NOT NULL)", on: handle)
-        try execute("CREATE TABLE duties (assistant TEXT PRIMARY KEY)", on: handle)
+        try execute(Schema.chats, on: handle)
+        try execute(Schema.duties, on: handle)
     }
 
     /// The purges that are owed (`Purge`): one per assistant.
     private func createPurges(on handle: OpaquePointer) throws {
-        try execute("CREATE TABLE purges (assistant TEXT PRIMARY KEY, wipe INTEGER NOT NULL)", on: handle)
+        try execute(Schema.purges, on: handle)
     }
 
     /// Records, in whatever transaction is open, that the rows of an
@@ -412,8 +576,8 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
     }
 
     /// Several statements, all of them or none.
-    private func atomically(_ body: () throws -> Void) throws {
-        let handle = try opened()
+    private func atomically(on opening: OpaquePointer? = nil, _ body: () throws -> Void) throws {
+        let handle = try opening ?? opened()
         try execute("BEGIN IMMEDIATE", on: handle)
         do {
             try body()
@@ -447,8 +611,12 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
 
     /// A statement with its values bound. Every bind is checked: a value
     /// that was not bound would be stored as something else.
-    private func prepared(_ sql: String, _ values: [Value]) throws -> OpaquePointer {
-        let handle = try opened()
+    private func prepared(_ sql: String, _ values: [Value], on opening: OpaquePointer? = nil) throws -> OpaquePointer {
+        let handle = try opening ?? opened()
+        return try Self.prepare(sql, values, on: handle)
+    }
+
+    private static func prepare(_ sql: String, _ values: [Value], on handle: OpaquePointer) throws -> OpaquePointer {
         var statement: OpaquePointer?
         let code = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
         guard code == SQLITE_OK, let statement else { throw Failure(step: "prepare", code: code) }
@@ -501,6 +669,7 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
     /// after the link file confirms the end. `endPairing` itself runs
     /// before that save, which can still fail and leave the pairing live.
     func removeUpdatesAfterUnpairing(device: String) throws {
+        try perform("DELETE FROM assistant_operations WHERE device = ?", [.text(device)], step: "end operations")
         try perform("DELETE FROM update_requests WHERE device = ? AND assistant IN (SELECT assistant FROM chats)",
                     [.text(device)], step: "end update requests")
     }
@@ -599,16 +768,32 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
     }
 
     func rows(of assistant: String) -> Stored<[ChatRow]> {
-        guard let statement = try? prepared("""
+        (try? Self.readRows(of: assistant, on: opened(), limit: nil)) ?? .unreadable
+    }
+
+    /// Borrow an already validated reader for the duration of this SELECT.
+    /// Only this bounded path observes task cancellation. The ordinary store
+    /// still reads all pairings of the assistant, even in a cancelled task.
+    static func readOnlyRows(of assistant: String, on handle: OpaquePointer, limit: Int) throws -> Stored<[ChatRow]> {
+        try Task.checkCancellation()
+        guard limit >= 0, sqlite3_db_readonly(handle, "main") == 1 else { return .unreadable }
+        return try readRows(of: assistant, on: handle, limit: limit)
+    }
+
+    private static func readRows(of assistant: String, on handle: OpaquePointer, limit: Int?) throws -> Stored<[ChatRow]> {
+        let statement = try prepare("""
             SELECT local_id, direction, number, item_id, role, kind, body, sent_at, state, code, device, wipe
             FROM rows WHERE assistant = ? ORDER BY position
-            """, [.text(assistant)]) else { return .unreadable }
+            """, [.text(assistant)], on: handle)
         defer { sqlite3_finalize(statement) }
+        if limit != nil, sqlite3_stmt_readonly(statement) == 0 { return .unreadable }
         var rows: [ChatRow] = []
         func text(_ column: Int32) -> String? { SQLiteChatStore.text(statement, column) }
         while true {
+            if limit != nil { try Task.checkCancellation() }
             let code = sqlite3_step(statement)
             if code == SQLITE_DONE { break }
+            if let limit, rows.count >= limit { return .unreadable }
             guard code == SQLITE_ROW, let localID = text(0), let direction = text(1).flatMap(ChatRow.Direction.init(rawValue:)),
                   let itemID = text(3), let role = text(4), let kind = text(5).flatMap(ChatRow.Kind.init(rawValue:)),
                   let body = text(6), let state = text(8).flatMap(ChatRow.State.init(rawValue:)), let device = text(10) else { return .unreadable }
@@ -804,6 +989,7 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
                 // but once settled these should go at the first pruning.
                 try perform("UPDATE update_requests SET created = 0 WHERE assistant = ?", [.text(assistant)], step: "delete")
             } else {
+                try perform("DELETE FROM assistant_operations WHERE assistant = ?", [.text(assistant)], step: "delete")
                 try perform("DELETE FROM update_requests WHERE assistant = ?", [.text(assistant)], step: "delete")
             }
             try perform("DELETE FROM chats WHERE assistant = ?", [.text(assistant)], step: "delete")
@@ -816,6 +1002,7 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
         guard let handle = try openedOrRemoved() else { return }
         try atomically {
             try perform("DELETE FROM rows WHERE assistant = ? AND wipe < ?", [.text(assistant), .whole(wipe)], step: "delete")
+            try perform("DELETE FROM assistant_operations WHERE assistant = ? AND wipe < ?", [.text(assistant), .whole(wipe)], step: "delete")
             try perform("DELETE FROM update_requests WHERE assistant = ? AND wipe < ?", [.text(assistant), .whole(wipe)], step: "delete")
         }
         try scrub(handle)
@@ -832,6 +1019,7 @@ final class SQLiteChatStore: ChatStore, UpdateRequestStore {
         do {
             return try opened()
         } catch let failure as Failure where failure.code == SQLITE_NOTADB {
+            guard slot == .legacy else { throw failure }
             close()
             for suffix in ["", "-wal", "-shm"] {
                 try DurableFile.remove(URL(fileURLWithPath: url.path + suffix))
@@ -1016,5 +1204,68 @@ final class ChatBook: @unchecked Sendable {
         rows[index].state = state
         rows[index].code = code
         changed = true
+    }
+}
+
+extension ChatStore {
+    var assistantOperations: (any AssistantOperationStore)? { nil }
+}
+
+extension SQLiteChatStore {
+    /// This survives a chat wipe, a deleted chat and the end of the pairing.
+    /// Each pairing has a new device: a new scan starts without any of them.
+    func bindAssistant(_ identity: AssistantIdentity, computer: LinkPublicKey, device: LinkPublicKey) throws {
+        guard let assistant = identity.key, !identity.isMain, assistant != computer,
+              try perform("""
+                INSERT INTO assistant_binding (assistant, device, computer, identity) VALUES (?, ?, ?, ?)
+                ON CONFLICT (assistant) DO UPDATE SET device = excluded.device
+                WHERE computer = excluded.computer AND identity = excluded.identity
+                """, [.text(assistant.hex), .text(device.hex), .text(computer.hex), .text(identity.json.encoded())],
+                step: "bind assistant") == 1 else { throw AssistantJournal.Failure.invalid }
+    }
+
+    func boundAssistants(device: LinkPublicKey) throws -> Set<String> {
+        let statement = try prepared("SELECT assistant FROM assistant_binding WHERE device = ?", [.text(device.hex)])
+        defer { sqlite3_finalize(statement) }
+        var found: Set<String> = []
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { return found }
+            guard code == SQLITE_ROW, let assistant = Self.text(statement, 0) else { throw Failure(step: "bound assistants", code: code) }
+            found.insert(assistant)
+        }
+    }
+
+    private func binding(_ owner: AssistantJournal.Owner) -> [Value] {
+        [.text(owner.scope.assistant), .text(owner.scope.device), .whole(owner.scope.wipe), .whole(owner.pairing)]
+    }
+
+    func assistantJournal(_ owner: AssistantJournal.Owner) throws -> AssistantJournal {
+        let statement = try prepared("""
+            SELECT journal FROM assistant_operations WHERE assistant = ? AND device = ? AND wipe = ? AND pairing = ?
+            """, binding(owner))
+        defer { sqlite3_finalize(statement) }
+        let code = sqlite3_step(statement)
+        var journal = AssistantJournal(owner: owner)
+        if code == SQLITE_ROW, let text = Self.text(statement, 0) {
+            journal = try AssistantJournal(owner: owner, encoded: text)
+        } else if code != SQLITE_DONE { throw Failure(step: "operations", code: code) }
+        let pin = try prepared("SELECT computer, identity FROM assistant_binding WHERE assistant = ? AND device = ?",
+                               [.text(owner.scope.assistant), .text(owner.scope.device)])
+        defer { sqlite3_finalize(pin) }
+        let found = sqlite3_step(pin)
+        if found == SQLITE_ROW, let key = Self.text(pin, 0), let target = Self.text(pin, 1) {
+            try journal.bind(LinkPublicKey(hex: key), AssistantIdentity(json: LinkJSON.parse(target, maximumBytes: 4096)))
+        } else if found != SQLITE_DONE { throw Failure(step: "binding", code: found) }
+        return journal
+    }
+
+    func saveAssistantJournal(_ value: AssistantJournal) throws {
+        let encoded = try value.encoded()
+        guard try perform("""
+            INSERT OR REPLACE INTO assistant_operations (assistant, device, wipe, pairing, journal) VALUES (?, ?, ?, ?, ?)
+            """, binding(value.owner) + [.text(encoded)], step: "save operations") == 1 else {
+            throw AssistantJournal.Failure.invalid
+        }
     }
 }

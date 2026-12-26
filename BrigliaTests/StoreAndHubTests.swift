@@ -689,3 +689,538 @@ final class StoreAndHubTests: XCTestCase {
         XCTAssertTrue(factory.sockets[0].sent.allSatisfy { !$0.hasPrefix(#"["EVENT""#) }, "a withdrawn text was published")
     }
 }
+
+/// The real slot factory and disk stores, with a private temporary
+/// Application Support directory and a synthetic Keychain per test.
+final class LinkSlotTests: XCTestCase {
+    private var support: URL!
+    private var accounts: [String: MemoryKeyStore] = [:]
+    private var root: URL { support.appendingPathComponent("Link", isDirectory: true) }
+    private var catalog: URL { root.appendingPathComponent("slots") }
+
+    override func setUpWithError() throws {
+        support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try DurableFile.prepareDirectory(support)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: support)
+    }
+
+    private func keys(_ account: String) -> MemoryKeyStore {
+        if let keys = accounts[account] { return keys }
+        let keys = MemoryKeyStore()
+        accounts[account] = keys
+        return keys
+    }
+
+    private var factory: LinkSlotFactory {
+        LinkSlotFactory(support: support, keyStore: { self.keys($0) })
+    }
+
+    private func failing(write: Int, afterRename: Bool) -> LinkSlotFactory {
+        var count = 0
+        return LinkSlotFactory(support: support, keyStore: { self.keys($0) }) { bytes, url in
+            count += 1
+            if count == write {
+                if afterRename {
+                    try DurableFile.write(bytes, to: url, flushDirectory: { _ in throw TestFailure.injected })
+                }
+                throw TestFailure.injected
+            }
+            try DurableFile.write(bytes, to: url)
+        }
+    }
+
+    private func key(_ byte: UInt8) throws -> LinkSecretKey {
+        try LinkSecretKey(bytes: Array(repeating: byte, count: 32))
+    }
+
+    func testIndependentKeyChatVaultAndLedgerWithIdenticalRowIDs() throws {
+        let first = try factory.reserve(for: key(1).publicKey)
+        let second = try factory.reserve(for: key(2).publicKey)
+        let slots: [LinkSlot] = [.legacy, first, second]
+        XCTAssertEqual(try factory.reserve(for: key(1).publicKey), first)
+        XCTAssertEqual(try factory.slots(), slots)
+        XCTAssertEqual(Set(slots.map(\.account)).count, 3)
+        XCTAssertEqual(LinkSlot.legacy.account, "slot-0.device-key")
+        let scope = ChatScope(assistant: try key(1).publicKey.hex, device: "same-device", wipe: 0)
+        for (index, slot) in slots.enumerated() {
+            let stores = try factory.open(slot)
+            try stores.keys.save(key(UInt8(index + 3)))
+            try stores.chat.add(ChatRow(localID: "row", scope: scope, direction: .outgoing, number: nil, itemID: "item",
+                                        role: "user", kind: .text, text: String(index), sentAt: 123, state: .draft, code: nil))
+            try stores.vault.keep([UInt8(index)], scope: scope, id: "item")
+            try stores.ledger.add(UploadRecord(itemID: "item", sha256: "same", host: "test.invalid",
+                                               keyHex: String(repeating: "1", count: 64), at: Int64(index)))
+        }
+        let restarted = factory
+        for (index, slot) in try restarted.slots().enumerated() {
+            let stores = try restarted.open(slot)
+            guard case .value(let stored) = stores.keys.load(),
+                  case .value(let rows) = stores.chat.rows(of: scope.assistant) else { return XCTFail() }
+            XCTAssertEqual(stored.publicKey, try key(UInt8(index + 3)).publicKey)
+            XCTAssertEqual(rows.map(\.text), [String(index)])
+            let file = try XCTUnwrap(stores.vault.url(scope: scope, id: "item"))
+            XCTAssertEqual(try Data(contentsOf: file), Data([UInt8(index)]))
+            XCTAssertEqual(try stores.ledger.records().map(\.at), [Int64(index)])
+        }
+        let a = try restarted.open(first)
+        try a.vault.erase(assistant: scope.assistant, before: nil)
+        try a.chat.erase(assistant: scope.assistant)
+        try a.ledger.remove(sha256: "same", host: "test.invalid")
+        for slot in slots {
+            let stores = try factory.open(slot)
+            guard case .value(let rows) = stores.chat.rows(of: scope.assistant) else { return XCTFail() }
+            XCTAssertEqual(rows.isEmpty, slot == first)
+            XCTAssertEqual(stores.vault.has(scope: scope, id: "item"), slot != first)
+            XCTAssertEqual(try stores.ledger.records().isEmpty, slot == first)
+        }
+    }
+
+    func testInterruptedRegistrationBeforeAndAfterBothRenamesIsRetryable() throws {
+        let first = try factory.reserve(for: key(1).publicKey)
+        var expected: [LinkSlot] = [.legacy, first]
+        for write in [1, 2] {
+            for afterRename in [false, true] {
+                let assistant = try key(UInt8(expected.count)).publicKey
+                let cut = failing(write: write, afterRename: afterRename)
+                XCTAssertThrowsError(try cut.reserve(for: assistant))
+                let slot = LinkSlot.additional(assistant)
+                if write == 1 && !afterRename {
+                    XCTAssertEqual(try factory.slots(), expected)
+                    XCTAssertThrowsError(try factory.open(slot))
+                } else {
+                    XCTAssertEqual(try factory.slots(), expected + [slot])
+                }
+                XCTAssertEqual(try factory.reserve(for: assistant), slot)
+                expected.append(slot)
+                XCTAssertEqual(try factory.slots(), expected)
+                XCTAssertEqual(try factory.open(slot).slot, slot)
+                XCTAssertEqual(keys(slot.account).saves, 0)
+            }
+        }
+    }
+
+    func testLostStaleOrDamagedCatalogNeverForgetsAdditionalLinks() throws {
+        let legacy = try factory.openLegacy()
+        XCTAssertTrue(legacy.catalogAvailable)
+        let stale = try Data(contentsOf: catalog)
+        let slot = try factory.reserve(for: key(1).publicKey)
+        let saved = try Data(contentsOf: catalog)
+        let next = try key(2).publicKey
+        for damage in [Data(), Data(saved.dropLast()), stale, Data("briglia-slots-v2".utf8)] {
+            try damage.write(to: catalog)
+            XCTAssertFalse(try factory.openLegacy().catalogAvailable)
+            XCTAssertThrowsError(try factory.slots())
+            XCTAssertThrowsError(try factory.reserve(for: next))
+            XCTAssertThrowsError(try factory.open(slot))
+            XCTAssertEqual(try Data(contentsOf: catalog), damage)
+        }
+        try FileManager.default.removeItem(at: catalog)
+        XCTAssertFalse(try factory.openLegacy().catalogAvailable)
+        XCTAssertThrowsError(try factory.slots())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: catalog.path))
+        try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: false)
+        XCTAssertFalse(try factory.openLegacy().catalogAvailable)
+        XCTAssertThrowsError(try factory.reserve(for: next))
+        try FileManager.default.removeItem(at: catalog)
+        try saved.write(to: catalog)
+        XCTAssertEqual(try factory.slots(), [.legacy, slot])
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+    }
+
+    /// The app was deleted and installed again: its keys are still there,
+    /// its files are not.
+    func testAKeyLeftBehindByADeletedAppDoesNotStopAConnection() throws {
+        let slot = try factory.reserve(for: key(1).publicKey)
+        for account in [slot.account, LinkSlot.legacy.account] { try keys(account).save(key(3)) }
+        try FileManager.default.removeItem(at: support)
+        try DurableFile.prepareDirectory(support)
+        XCTAssertEqual(try factory.slots(), [.legacy])
+        // Locked, or it can't be deleted just now: tried again later.
+        keys(slot.account).setUnreadable(true)
+        XCTAssertThrowsError(try factory.reserve(for: key(1).publicKey))
+        keys(slot.account).setUnreadable(false)
+        keys(slot.account).setFailing(true)
+        XCTAssertThrowsError(try factory.reserve(for: key(1).publicKey))
+        XCTAssertEqual(try factory.slots(), [.legacy])
+        keys(slot.account).setFailing(false)
+        XCTAssertEqual(try factory.reserve(for: key(1).publicKey), slot)
+        XCTAssertNil(keys(slot.account).current)
+        XCTAssertEqual(try factory.slots(), [.legacy, slot])
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+        XCTAssertNotNil(keys(LinkSlot.legacy.account).current, "the first place replaces its key when it is paired")
+    }
+
+    /// A list that can't be read may well know the place of that key.
+    func testAKeyIsNeverRemovedWhileTheListOrAFolderMayKnowIt() throws {
+        let slot = try factory.reserve(for: key(1).publicKey)
+        try keys(slot.account).save(key(3))
+        let saved = try Data(contentsOf: catalog)
+        try Data(saved.dropLast()).write(to: catalog)
+        XCTAssertThrowsError(try factory.reserve(for: key(1).publicKey))
+        try FileManager.default.removeItem(at: catalog)
+        XCTAssertThrowsError(try factory.reserve(for: key(1).publicKey), "its folder is there")
+        XCTAssertEqual(keys(slot.account).current?.publicKey, try key(3).publicKey)
+        try saved.write(to: catalog)
+        XCTAssertEqual(try factory.reserve(for: key(1).publicKey), slot)
+        XCTAssertEqual(keys(slot.account).current?.publicKey, try key(3).publicKey)
+    }
+
+    func testRefusesOccupiedAccountAndDamagedOrAliasedSlot() throws {
+        let slot = LinkSlot.additional(try key(1).publicKey)
+        let folder = root.appendingPathComponent(slot.id, isDirectory: true)
+        let legacy = root.appendingPathComponent("slot-0", isDirectory: true)
+        let assistant = try XCTUnwrap(slot.assistant)
+        XCTAssertThrowsError(try factory.open(slot))
+        keys(slot.account).setUnreadable(true)
+        XCTAssertThrowsError(try factory.reserve(for: assistant))
+        XCTAssertEqual(try factory.slots(), [.legacy])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        accounts[slot.account] = MemoryKeyStore()
+        XCTAssertEqual(try factory.reserve(for: assistant), slot)
+        let moved = root.appendingPathComponent("saved", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: moved)
+        XCTAssertThrowsError(try factory.open(slot))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: legacy)
+        XCTAssertThrowsError(try factory.open(slot))
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.moveItem(at: moved, to: folder)
+        let link = folder.appendingPathComponent("app-link.json")
+        let bytes = try Data(contentsOf: link)
+        try Data([0]).write(to: link)
+        XCTAssertThrowsError(try factory.open(slot))
+        XCTAssertEqual(try Data(contentsOf: link), Data([0]))
+        try FileManager.default.removeItem(at: link)
+        XCTAssertThrowsError(try factory.open(slot))
+        XCTAssertThrowsError(try factory.reserve(for: assistant))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link.path))
+        try bytes.write(to: link)
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+        XCTAssertEqual(keys(slot.account).saves, 0)
+    }
+
+    /// What can't be read in the first place says nothing about the others.
+    func testDamagedFirstPlaceLeavesTheOtherChatsOpen() throws {
+        let slot = try factory.reserve(for: key(1).publicKey)
+        let folder = root.appendingPathComponent("slot-0", isDirectory: true)
+        let link = folder.appendingPathComponent("app-link.json")
+        try Data([0]).write(to: link)
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+        XCTAssertThrowsError(try factory.reserve(for: key(2).publicKey), "It could be this one's")
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createDirectory(at: link, withIntermediateDirectories: false)
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+        XCTAssertThrowsError(try factory.reserve(for: key(2).publicKey))
+        XCTAssertEqual(try factory.slots(), [.legacy, slot])
+
+        XCTAssertThrowsError(try failing(key: "slot-0.device-key").forget(.legacy))
+        try factory.forget(.legacy)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+        XCTAssertEqual(try factory.slots(), [.legacy, slot])
+        XCTAssertEqual(try factory.openLegacy().slot, .legacy)
+        XCTAssertEqual(try factory.open(slot).slot, slot)
+        XCTAssertEqual(try factory.reserve(for: key(2).publicKey), try LinkSlot.additional(key(2).publicKey))
+    }
+
+    private func failing(key account: String) -> LinkSlotFactory {
+        LinkSlotFactory(support: support, keyStore: {
+            guard $0 == account else { return self.keys($0) }
+            let broken = MemoryKeyStore()
+            broken.setFailing(true)
+            return broken
+        })
+    }
+
+    /// Given up by the user, whatever is wrong with it, and also after an
+    /// interruption. Its assistant can then be connected like a new one.
+    func testForgettingAnUnreadableSlotEmptiesItsPlaceOnly() throws {
+        let first = try factory.reserve(for: key(1).publicKey)
+        let other = try factory.reserve(for: key(2).publicKey)
+        let folder = root.appendingPathComponent(first.id, isDirectory: true)
+        for damage in 0..<4 {
+            try keys(first.account).save(key(3))
+            switch damage {
+            case 0: try Data([0]).write(to: folder.appendingPathComponent("app-link.json"))
+            case 1: try FileManager.default.removeItem(at: folder.appendingPathComponent("chat.sqlite"))
+            case 2: try FileManager.default.removeItem(at: folder)
+            default: keys(first.account).setUnreadable(true)
+            }
+            XCTAssertThrowsError(try factory.open(first))
+            // Cut short before the list was written: nothing opens, and the
+            // same can be done again.
+            XCTAssertThrowsError(try failing(write: 1, afterRename: false).forget(first))
+            XCTAssertEqual(Set(try factory.slots()), [.legacy, first, other])
+            XCTAssertThrowsError(try factory.open(first))
+            XCTAssertThrowsError(try factory.reserve(for: key(1).publicKey))
+            try factory.forget(first)
+            XCTAssertEqual(try factory.slots(), [.legacy, other])
+            XCTAssertThrowsError(try factory.forget(first))
+            XCTAssertEqual(try factory.open(other).slot, other)
+            XCTAssertNil(keys(first.account).current)
+            XCTAssertEqual(try factory.reserve(for: key(1).publicKey), first)
+            XCTAssertEqual(try factory.open(first).slot, first)
+        }
+    }
+
+    func testSwappedDatabasesAndVaultsCannotBeAdopted() throws {
+        let a = try factory.reserve(for: key(1).publicKey)
+        let b = try factory.reserve(for: key(2).publicKey)
+        let manager = FileManager.default
+        let temp = root.appendingPathComponent("swap")
+        for component in ["chat.sqlite", "files"] {
+            let first = root.appendingPathComponent(a.id).appendingPathComponent(component)
+            let second = root.appendingPathComponent(b.id).appendingPathComponent(component)
+            func swap() throws {
+                try manager.moveItem(at: first, to: temp)
+                try manager.moveItem(at: second, to: first)
+                try manager.moveItem(at: temp, to: second)
+            }
+            try swap()
+            XCTAssertThrowsError(try factory.open(a))
+            XCTAssertThrowsError(try factory.open(b))
+            XCTAssertEqual(try factory.openLegacy().slot, .legacy)
+            try swap()
+            XCTAssertEqual(try factory.open(a).slot, a)
+            XCTAssertEqual(try factory.open(b).slot, b)
+        }
+    }
+
+    func testInvalidButChecksummedCatalogCannotSupplyPathsOrDuplicateAnIdentity() throws {
+        let assistant = try key(1).publicKey
+        let slot = try factory.reserve(for: assistant)
+        let valid = try Data(contentsOf: catalog)
+        for suffix in [assistant.hex, "../slot-0", "slot-0", "+" + assistant.hex, assistant.hex.uppercased()] {
+            let body = Array("briglia-slots-v1\nslot-0\n\(assistant.hex)\n\(suffix)\n".utf8)
+            let bad = Data(body + Array(BlobCipher.sha256Hex(body).utf8))
+            try bad.write(to: catalog)
+            XCTAssertThrowsError(try factory.slots())
+            XCTAssertFalse(try factory.openLegacy().catalogAvailable)
+            XCTAssertEqual(try Data(contentsOf: catalog), bad)
+        }
+        try valid.write(to: catalog)
+        XCTAssertEqual(try factory.slots(), [.legacy, slot])
+    }
+
+    func testPreCatalogPairingAndPendingSendSurviveFailedMigrationAndRestart() async throws {
+        var check = Checks()
+        let world = TestWorld(clock: ManualClock())
+        let directory = root.appendingPathComponent("slot-0", isDirectory: true)
+        try DurableFile.prepareDirectory(directory)
+        let vault = DiskFileVault(directory: support.appendingPathComponent("files", isDirectory: true))
+        let ledger = DiskUploadLedger(url: vault.directory.appendingPathComponent("uploads.json"))
+        var config = PhoneHost.Configuration()
+        config.runsTicker = false
+        config.files.vault = vault
+        config.files.ledger = ledger
+        let device = keys("slot-0.device-key")
+        let original = PhoneHost(keys: device, storage: FileLinkStorage(directory: directory),
+                                 chat: SQLiteChatStore(url: directory.appendingPathComponent("chat.sqlite")),
+                                 factory: world.factory, clock: world.clock, configuration: config, report: { _ in })
+        await original.start()
+        let publicKey = try await original.pair(payload: world.offer())
+        await check.eventually("first session") { await original.snapshot().reconciled }
+        let snapshot = await original.snapshot()
+        let scope = try XCTUnwrap(snapshot.scope)
+        world.setOffline(true)
+        world.dropConnections()
+        await check.eventually("offline") { await original.snapshot().relaysUp == 0 }
+        try await original.say("waiting for the original assistant")
+        let pending = await original.currentRows()
+        check.equal(pending.map(\.state), [.queued])
+        await original.stop()
+        try vault.keep([1, 2, 3], scope: scope, id: "original")
+        let record = UploadRecord(itemID: "original", sha256: "test", host: "test.invalid",
+                                  keyHex: String(repeating: "1", count: 64), at: world.clock.now().milliseconds)
+        try ledger.add(record)
+        let document = directory.appendingPathComponent("app-link.json")
+        let before = try Data(contentsOf: document)
+        let abandoned = root.appendingPathComponent(".slots.interrupted.tmp")
+        try Data([0]).write(to: abandoned)
+        for afterRename in [false, true] {
+            let stores = try failing(write: 1, afterRename: afterRename).openLegacy()
+            check.isFalse(stores.catalogAvailable)
+            check.equal(stores.slot, .legacy)
+            check.equal(try Data(contentsOf: document), before)
+            check.isFalse(FileManager.default.fileExists(atPath: abandoned.path))
+            check.equal(stores.vault.directory.path, vault.directory.path)
+            check.equal(stores.ledger.url.path, ledger.url.path)
+            check.equal(try stores.ledger.records(), [record])
+            let url = try XCTUnwrap(stores.vault.url(scope: scope, id: "original"))
+            check.equal(try Data(contentsOf: url), Data([1, 2, 3]))
+            let host = stores.host(configuration: config, factory: world.factory, clock: world.clock, report: { _ in })
+            await host.start()
+            let restored = await host.snapshot()
+            check.equal(restored.scope, scope)
+            check.equal(restored.phase, .paired)
+            check.equal(restored.device, publicKey)
+            check.equal(restored.unanswered, 1)
+            let rows = await host.currentRows()
+            check.equal(rows.map(\.itemID), pending.map(\.itemID))
+            check.equal(rows.map(\.state), [.queued])
+            await host.stop()
+        }
+        let reopened = try factory.openLegacy()
+        check.isTrue(reopened.catalogAvailable)
+        check.equal(try factory.slots(), [.legacy])
+        check.equal(try Data(contentsOf: document), before)
+        do {
+            _ = try factory.reserve(for: LinkPublicKey(hex: scope.assistant))
+            check.require(false, "allocated the assistant already paired in slot zero")
+        } catch LinkSlotFactory.Failure.legacyAssistant {}
+        world.setOffline(false)
+        let host = reopened.host(configuration: config, factory: world.factory, clock: world.clock, report: { _ in })
+        await host.start()
+        await check.eventually("the original item was acknowledged") { await host.snapshot().unanswered == 0 }
+        check.equal(world.texts, ["waiting for the original assistant"])
+        check.equal(world.textIDs, pending.map(\.itemID))
+        check.equal(device.saves, 1)
+        await host.stop()
+        try check.done()
+    }
+
+    /// The tables of a chat database, after `changes` to it.
+    private func tables(_ database: URL, after changes: String = "") throws -> Set<String> {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(database.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              sqlite3_exec(handle, changes, nil, nil, nil) == SQLITE_OK else { throw TestFailure.injected }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(handle, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                                 -1, &statement, nil) == SQLITE_OK else { throw TestFailure.injected }
+        var names: Set<String> = []
+        while sqlite3_step(statement) == SQLITE_ROW { names.insert(String(cString: sqlite3_column_text(statement, 0))) }
+        return names
+    }
+
+    /// The data folder as build 7 leaves it: its one link in `slot-0`, no
+    /// list of slots, and a chat database without the two tables added
+    /// since. The ordinary start opens it, where it is, again and again.
+    func testBuildSevenDataFolderOpensWithItsChatKeyAndPairing() async throws {
+        var check = Checks()
+        let world = TestWorld(clock: ManualClock())
+        let directory = root.appendingPathComponent("slot-0", isDirectory: true)
+        try DurableFile.prepareDirectory(directory)
+        let database = directory.appendingPathComponent("chat.sqlite")
+        let device = keys("slot-0.device-key")
+        var config = PhoneHost.Configuration()
+        config.runsTicker = false
+        let original = PhoneHost(keys: device, storage: FileLinkStorage(directory: directory), chat: SQLiteChatStore(url: database),
+                                 factory: world.factory, clock: world.clock, configuration: config, report: { _ in })
+        await original.start()
+        let publicKey = try await original.pair(payload: world.offer())
+        await check.eventually("first session") { await original.snapshot().reconciled }
+        try world.act { _, assistant, now in try assistant.post("before the update", now: now) }
+        await check.eventually("the chat") { await original.currentRows().count == 1 }
+        let scope = await original.snapshot().scope
+        await original.stop()
+        let added: Set = ["assistant_operations", "assistant_binding"]
+        // Build 7 too keeps `update_import` until the first update request.
+        let old: Set = ["rows", "chats", "duties", "purges", "update_requests", "update_import"]
+        check.equal(try tables(database, after: added.map { "DROP TABLE \($0);" }.joined()), old)
+        check.isFalse(FileManager.default.fileExists(atPath: catalog.path))
+        let document = directory.appendingPathComponent("app-link.json")
+        let before = try Data(contentsOf: document)
+
+        config.assistantDiscovery = true
+        for start in 1...2 {
+            let stores = try factory.openLegacy()
+            check.isTrue(stores.catalogAvailable)
+            check.equal(try factory.slots(), [.legacy])
+            if start == 1 { check.equal(try Data(contentsOf: document), before) }
+            let host = stores.host(configuration: config, factory: world.factory, clock: world.clock, report: { _ in })
+            await host.start()
+            let opened = await host.snapshot()
+            check.equal(opened.phase, .paired)
+            check.equal(opened.scope, scope)
+            check.equal(opened.device, publicKey)
+            let texts = ["before the update", "after the update"]
+            let rows = await host.currentRows()
+            check.equal(rows.map(\.text), Array(texts.prefix(start)))
+            // Opening takes the rows of `update_import` over and drops it.
+            check.equal(try tables(database), old.subtracting(["update_import"]).union(added))
+            if start == 1 {
+                try world.act { _, assistant, now in try assistant.post(texts[1], now: now) }
+                await check.eventually("the same pairing goes on") { await host.currentRows().map(\.text) == texts }
+            }
+            await host.stop()
+            world.clock.advance(seconds: 2)
+        }
+        check.equal(device.saves, 1)
+        try check.done()
+    }
+
+    func testSameNameDifferentPeersAndWrongOfferBeforeKeySave() async throws {
+        var check = Checks()
+        let first = TestWorld(clock: ManualClock())
+        let second = TestWorld(clock: ManualClock())
+        let one = try first.offer()
+        let two = try second.offer()
+        let a = try PairingOffer(payload: one)
+        let b = try PairingOffer(payload: two)
+        check.equal(a.name, b.name)
+        let slotA = try factory.reserve(for: a.assistant)
+        let slotB = try factory.reserve(for: b.assistant)
+        check.notEqual(slotA, slotB)
+        var config = PhoneHost.Configuration()
+        config.runsTicker = false
+        let hostA = try factory.open(slotA).host(configuration: config, factory: first.factory, clock: first.clock, report: { _ in })
+        let hostB = try factory.open(slotB).host(configuration: config, factory: second.factory, clock: second.clock, report: { _ in })
+        await hostA.start()
+        await hostB.start()
+        do {
+            try await hostB.pair(payload: one)
+            check.require(false, "accepted the other assistant's offer")
+        } catch PhoneHost.Refusal.code {}
+        check.equal(keys(slotB.account).saves, 0)
+        check.equal(second.everOpened, 0)
+        let deviceA = try await hostA.pair(payload: one)
+        let deviceB = try await hostB.pair(payload: two)
+        check.notEqual(deviceA, deviceB)
+        await check.eventually("first paired") { await hostA.snapshot().reconciled }
+        await check.eventually("second paired") { await hostB.snapshot().reconciled }
+        try await hostA.say("first", localID: "same")
+        try await hostB.say("second", localID: "same")
+        await check.eventually("first acknowledged") { await hostA.snapshot().unanswered == 0 }
+        await check.eventually("second acknowledged") { await hostB.snapshot().unanswered == 0 }
+        check.equal(first.texts, ["first"])
+        check.equal(second.texts, ["second"])
+        await hostA.stop()
+        await hostB.stop()
+        for (slot, world, device, text) in [(slotA, first, deviceA, "first"), (slotB, second, deviceB, "second")] {
+            world.setOffline(true)
+            let host = try factory.open(slot).host(configuration: config, factory: world.factory, clock: world.clock, report: { _ in })
+            await host.start()
+            let snapshot = await host.snapshot()
+            check.equal(snapshot.phase, .paired)
+            check.equal(snapshot.assistant, slot.assistant?.hex)
+            check.equal(snapshot.device, device)
+            let rows = await host.currentRows()
+            check.equal(rows.filter { $0.direction == .outgoing }.map(\.text), [text])
+            await host.stop()
+        }
+        keys(slotB.account).setUnreadable(true)
+        do {
+            _ = try factory.open(slotB)
+            check.require(false, "opened an unreadable key")
+        } catch LinkSlotFactory.Failure.unavailable {}
+        check.equal(try factory.open(slotA).slot, slotA)
+        keys(slotB.account).setUnreadable(false)
+        check.equal(try factory.open(slotB).slot, slotB)
+        check.equal(keys(slotB.account).saves, 1)
+        let original = keys(slotB.account)
+        for wrong in [MemoryKeyStore(), keys(slotA.account)] {
+            accounts[slotB.account] = wrong
+            do {
+                _ = try factory.open(slotB)
+                check.require(false, "resumed a pairing without its own device key")
+            } catch LinkSlotFactory.Failure.unavailable {}
+        }
+        accounts[slotB.account] = original
+        check.equal(try factory.open(slotB).slot, slotB)
+        try check.done()
+    }
+}

@@ -1,150 +1,378 @@
 import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
-enum ChatSheet: Identifiable {
-    /// `settings` carries the name of the page to open, if any.
-    case status, settings(String?), assistants, scanner
-    var id: String {
-        switch self {
-        case .status: "status"
-        case .settings: "settings"
-        case .assistants: "assistants"
-        case .scanner: "scanner"
-        }
-    }
+/// Destinations offered by the AI capsule.
+enum ChatSheet {
+    case ai(AIChatPresentation), aiProvider(AIChatAnchor)
 }
 
+@MainActor
 struct ChatScreen: View {
     @Environment(AppStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
-    @State private var sheet: ChatSheet?
-    /// The assistant Settings or Status were opened for. When it goes
-    /// (the computer erased it) the sheet closes with it: what it showed,
-    /// and every page and question opened in it, were about that one.
-    @State private var sheetFor: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private struct Drawer {
+        let id = UUID()
+        let origin: ChatOrigin
+    }
+    @State private var drawer: Drawer?
+    @State private var closingDrawer = false
+    @State private var presentation = ChatPresentation()
+    @FocusState private var composing: Bool
     /// (Fifth slice) the pickers of the + menu, and the voice recorder.
     @State private var choosingPhotos = false
-    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var photoOrigin = ""
+    @State private var fileOrigin = ""
+    @State private var cameraOrigin = ""
     @State private var choosingFile = false
     @State private var takingPhoto = false
     @State private var recorder = VoiceRecorder()
     /// (Media slice) a recording being encoded (Send pressed): a second
     /// press sends nothing more.
     @State private var encodingVoice = false
-    /// (Codex round 1, R2) where the open picker's or camera's result goes,
-    /// and which recording is under way: taken when they begin.
-    @State private var pickOrigin: String?
+    @State private var requestingMicrophone = false
     @State private var voiceOrigin: AppStore.VoiceOrigin?
     let route: DebugRoute
-    /// The phone was connected to an assistant from this screen (a new
-    /// code scanned from a chat that was no longer connected).
+    /// The scanner accepted and selected a new pairing from this screen.
     var onPaired: () -> Void = { }
+    var navigation = AssistantNavigation()
+
+    private var panel: AssistantPanel {
+        AssistantPanel(assistants: store.assistants, selected: store.target, computers: navigation.computers())
+    }
+
+    private var canScan: Bool {
+        store.canOpenScanner && unobstructed && !closingDrawer
+    }
+
+    private var unobstructed: Bool {
+        scenePhase == .active && clearForSheet
+    }
+
+    // A system authentication prompt can make the scene inactive without
+    // giving another route ownership of the editor.
+    private var clearForSheet: Bool {
+        !choosingPhotos && !choosingFile && !takingPhoto &&
+            !store.isRecording && store.voiceOrigin == nil &&
+            !requestingMicrophone && !encodingVoice && voiceOrigin == nil && heldVoice == nil &&
+            compression == nil && !tooLargeShown && !microphoneRefused && store.media.refusal == nil && store.notice == nil
+    }
+
+    private var covered: Bool { drawer != nil || closingDrawer }
+
+    private var canNavigate: Bool {
+        presentation.page == nil && !choosingPhotos && !choosingFile && !takingPhoto
+    }
+
+    private func openDrawer(for origin: ChatOrigin) {
+        guard !covered, canNavigate, origin.current(in: store) else { return }
+        presentation.interrupt()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) { drawer = Drawer(origin: origin) }
+    }
+
+    private func closeDrawer(_ session: Drawer) {
+        guard drawer?.id == session.id else { return }
+        // Keep the entire chat shielded until the outgoing panel is gone.
+        closingDrawer = true
+        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2), completionCriteria: .removed) {
+            drawer = nil
+        } completion: {
+            closingDrawer = false
+        }
+    }
+
+    @ViewBuilder
+    private func drawerOverlay(_ snapshot: AssistantPanel) -> some View {
+        if let session = drawer {
+            let close = { closeDrawer(session) }
+            let valid = { drawer?.id == session.id && canNavigate && session.origin.current(in: store) }
+            let injected = snapshot.sections.compactMap(\.creation).map { scope in
+                (scope, store.aiReport(for: scope.main)?.access)
+            }
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture(perform: close)
+                .accessibilityHidden(true)
+                .transition(.opacity)
+            AssistantDrawer(panel: snapshot, close: close, select: { row in
+                guard valid(), let target = panel.selection(for: row), store.selectChat(target) else { return }
+                close()
+            }, create: navigation.newAssistant.map { start in
+                { (scope: AssistantPanel.Creation) in
+                    guard valid(), panel.permits(scope), let captured = injected.first(where: { $0.0 == scope }),
+                          captured.1 == store.aiReport(for: scope.main)?.access,
+                          store.captureChat(scope.main.assistant) == scope.main else { return }
+                    close()
+                    start(scope)
+                }
+            }, creation: { section in
+                navigation.newAssistant == nil ? presentation.drawerAction(section, in: store) : nil
+            }, present: { action in
+                guard valid(), unobstructed, navigation.newAssistant == nil,
+                      presentation.create(action, panel: panel, in: store) else { return }
+                close()
+            }, obstacle: { AssistantObstacle(creatingOn: $0, in: store) }, enabled: unobstructed, settings: {
+                presentation.listedAssistant($0, from: session.origin, in: store)
+            }, edit: { scope in
+                guard valid(), unobstructed,
+                      presentation.editAssistant(scope, in: store, makeFlow: { AssistantSettingsFlow(store: $0) }) else { return }
+                close()
+            }, editObstacle: { AssistantObstacle(editing: $0, in: store) }, connect: canScan ? {
+                guard valid(), canScan else { return }
+                close()
+                presentation.open(.scanner(UUID()), from: session.origin, in: store)
+            } : nil)
+            .transition(reduceMotion ? .identity : .move(edge: .leading))
+            .zIndex(1)
+        }
+    }
 
     /// What is being typed or recorded is not this view's state: the
     /// store (the link behind it) keeps it with the chat it belongs to, so
     /// that it goes when that chat is erased (a wipe on the computer does
     /// not replace this view).
-    private var draft: Binding<String> {
-        Binding(get: { store.composerText }, set: { store.composerText = $0 })
+    private func draft(for owner: AssistantTarget?) -> Binding<String> {
+        Binding(get: { store.composer(for: owner)?.text ?? "" }, set: { store.compose($0, for: owner) })
     }
 
     /// Only the chat that owns the microphone can keep the display awake.
     /// Its recording bar can outlive capture while the note is encoded.
     private var activeVoiceID: UUID? {
-        guard let voiceOrigin, scenePhase == .active, sheet == nil,
-              !choosingPhotos, !choosingFile, !takingPhoto,
+        guard let voiceOrigin, scenePhase == .active, canNavigate, !covered,
               store.current?.state.isDisconnected == false,
               store.stillRecording(voiceOrigin), store.isRecording else { return nil }
         return voiceOrigin.id
     }
 
+    private func show(_ content: ChatPresentation.Page.Content, from origin: ChatOrigin) {
+        guard !covered, canNavigate, scenePhase == .active else { return }
+        composing = false
+        presentation.open(content, from: origin, in: store)
+    }
+
+    @ViewBuilder
+    private func presentedSheet(_ item: ChatPresentation.Page) -> some View {
+        if presentation.visible(item, in: store) {
+            switch item.content {
+            case .ai(let context, let request, let row):
+                if let anchor = AIChatAnchor(store), anchor.chat == context.source {
+                    AIChoiceSheet(chat: .init(anchor: anchor, context: context, request: request,
+                                              name: row.name, portrait: row.portrait, accent: row.accent)) {
+                        guard !covered, unobstructed else { return }
+                        presentation.accounts(context, from: item, in: store)
+                    }
+                }
+            case .creation(_, let model):
+                NewAssistantSheet(model, accounts: { context in
+                    guard !covered, unobstructed else { return }
+                    presentation.accounts(context, from: item, in: store)
+                }, onCreated: { result in
+                    presentation.created(result, from: item, in: store, allowNavigation: !covered && unobstructed)
+                })
+            case .assistant(let model):
+                AssistantSettingsSheet(model) { presentation.applied($0, editor: model, from: item, in: store) }
+            case .status:
+                StatusSheet(openSettings: { page in
+                    guard !covered, scenePhase == .active else { return }
+                    presentation.settings(page.rawValue, from: item, in: store)
+                }, askToStop: route.screen == "stopconfirm")
+            case .settings(let name):
+                settings(name, for: item)
+            case .provider(_, let accounts):
+                settings(accounts == nil ? "provider" : "accounts", for: item)
+            case .scanner(let session):
+                ScannerScreen(isCurrent: { presentation.scanning(session, in: store) }, onDone: { paired in
+                    // A successful finish has already selected the new row.
+                    guard presentation.page?.id == item.id,
+                          case .scanner(let current)? = presentation.page?.content, current == session else { return }
+                    presentation.dismiss(item)
+                    if paired { onPaired() }
+                }).id(session)
+            }
+        }
+    }
+
+    private func settings(_ name: String?, for item: ChatPresentation.Page) -> some View {
+        SettingsScreen(initialName: name, several: SettingsReach.several(store), presentation: presentation, page: item, canEdit: {
+            !covered && !composing && clearForSheet
+        }, onAddAssistant: {
+            guard !covered, canScan else { return }
+            presentation.scan(from: item, in: store)
+        })
+    }
+
+    private struct ProgressKey: Equatable {
+        let operation: String?
+        let revision: Int
+    }
+
+    private func presenting<Content: View>(_ layout: Content, origin: ChatOrigin) -> some View {
+        let item = presentation.page
+        let binding = Binding(get: { presentation.page }, set: { value in
+            if value == nil, let item { presentation.dismiss(item) }
+        })
+        let operation = presentation.awaitingChat
+        let progress = ProgressKey(operation: operation, revision: operation == nil ? 0 : store.revision)
+        return layout
+            .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in
+                if presentation.hasHandoff { presentation.interrupt() }
+            }, including: presentation.hasHandoff ? .all : .subviews)
+            .sheet(item: binding, onDismiss: {
+                if !unobstructed || covered { presentation.interrupt() }
+                presentation.didDismiss(in: store)
+            }) { page in
+                presentedSheet(page).id(page.id)
+            }
+            .onChange(of: origin) { _, _ in
+                if let drawer, !drawer.origin.current(in: store) { closeDrawer(drawer) }
+                presentation.reconcile(in: store)
+            }
+            .onChange(of: item?.valid(in: store), initial: true) { _, valid in
+                if valid == false { presentation.reconcile(in: store) }
+            }
+            .onChange(of: ObjectIdentifier(store)) { _, _ in presentation.reconcile(in: store) }
+            .onChange(of: store.revision) { _, _ in
+                if presentation.hasForm { presentation.reconcile(in: store) }
+            }
+            .onChange(of: covered || composing || !clearForSheet) { _, busy in
+                if busy, let item { presentation.invalidateSettings(from: item) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                presentation.settingsActivity(active: false, background: true)
+            }
+            .onDisappear {
+                if let item { presentation.invalidateSettings(from: item) }
+            }
+            .onChange(of: composing || !unobstructed) { _, busy in
+                if busy { presentation.interrupt() }
+            }
+            .task(id: progress) {
+                guard let operation, presentation.awaitingChat == operation else { return }
+                guard !covered, canNavigate, unobstructed, !composing else {
+                    presentation.interrupt()
+                    return
+                }
+                await presentation.advance(in: store)
+            }
+    }
+
     var body: some View {
         let assistant = store.current
+        let origin = ChatOrigin(store)
+        let owner = origin.chat
+        let place = store.composerPlace
         let messages = store.messages
-        ZStack {
+        let snapshot = panel
+        let conversation = ZStack {
             Palette.paper.ignoresSafeArea()
             if messages.isEmpty, assistant?.state.isDisconnected == true {
                 // A chat the phone keeps of an assistant it is no longer
                 // connected to, with nothing in it: nothing to suggest.
                 Color.clear
             } else if messages.isEmpty {
-                EmptyChat(name: assistant?.name ?? "") { store.composerText = $0 }
+                EmptyChat(name: assistant?.name ?? "", portrait: snapshot.current?.portrait) { store.compose($0, for: owner) }
             } else {
                 messageList(messages)
+                    .scrollDisabled(covered)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
-                ChatHeader(assistant: assistant, canSwitch: true,
-                           onTitle: { sheet = .assistants }, onSettings: { sheet = .settings(nil) })
-                UpdatePanel(openStatus: { sheet = .status },
-                            inFront: sheet == nil && !choosingPhotos && !choosingFile && !takingPhoto)
+                ChatHeader(assistant: assistant, panel: snapshot, covered: covered, onTitle: { openDrawer(for: origin) },
+                           onSettings: { show(.settings(nil), from: origin) })
+                UpdatePanel(openStatus: { show(.status, from: origin) },
+                            inFront: canNavigate && !covered)
+                    .id(place)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+
+        let layout = conversation.safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
-                if let assistant, assistant.state.isOffline { OfflineBanner() }
-                if let assistant, case .working(let step, let since) = assistant.state {
+                let halted = snapshot.current.flatMap { $0.state.halted($0.name) }
+                if let halted {
+                    OfflineBanner(symbol: "power", text: halted.title + ". " + halted.detail)
+                } else if let assistant, assistant.state.isOffline { OfflineBanner() }
+                if halted == nil, let assistant, case .working(let step, let since) = assistant.state {
                     // On the real link layer `since` is when the computer's
                     // document said "working", not the task's start: no
                     // elapsed time is shown as if it were.
                     ActivityBar(name: assistant.name, step: step, since: since, jobs: store.status.jobs.count,
-                                showsElapsed: !store.isRemote, onTap: { sheet = .status })
+                                showsElapsed: !store.isRemote, onTap: { show(.status, from: origin) })
                 }
                 if let assistant, assistant.state.isDisconnected {
                     // The chat can be read; nothing can be written into it.
-                    DisconnectedBar(name: assistant.name, onScan: { sheet = .scanner })
+                    DisconnectedBar(name: assistant.name, canScan: canScan, onScan: {
+                        guard !covered, canNavigate, canScan, owner == store.target else { return }
+                        show(.scanner(UUID()), from: origin)
+                    })
                 } else if store.isRecording {
+                    let recording = voiceOrigin
                     RecordingBar(offset: store.isLive ? 0 : 7, onCancel: {
-                        recorder.discard()
-                        store.cancelRecording()
-                        voiceOrigin = nil
-                        store.isRecording = false
+                        guard owner == store.target, recording == voiceOrigin else { return }
+                        if store.isLive { cancelCapture() } else { store.isRecording = false }
                     }, onSend: {
-                        guard store.isLive else { store.sendRecording(nil); return }
-                        guard !encodingVoice, let origin = voiceOrigin else { return }
-                        encodingVoice = true
-                        store.sendsPreparing += 1
-                        Task { @MainActor in
-                            let note = await recorder.finish()
-                            encodingVoice = false
-                            // Handed over below (or held for the user's answer).
-                            defer { store.sendsPreparing -= 1 }
-                            // (Build 5) with files in the composer the voice note
-                            // goes with them; one too large at full quality is
-                            // asked about first, as Send asks.
-                            if note != nil, store.stillRecording(origin), store.composer.fullQualityTooLarge {
-                                heldVoice = HeldVoice(note: note, origin: origin)
-                                return
-                            }
-                            // Sent only if this recording is still the one under
-                            // way, in the chat it began in.
-                            store.finishRecording(note, origin: origin)
-                        }
+                        guard owner == store.target, recording == voiceOrigin else { return }
+                        if store.isLive {
+                            if let recording { encode(recording) }
+                        } else { store.sendRecording(nil) }
                     })
                 } else {
-                    let composer = store.composer
+                    let composer: ComposerState = store.composer
                     let preparing = store.media.items(in: store.composerPlace)
                     if !composer.files.isEmpty || !preparing.isEmpty {
                         AttachmentTray(files: composer.files, preparing: preparing, fullQuality: composer.fullQuality,
-                                       onFullQuality: { store.composerFullQuality = $0 },
-                                       onRemove: { store.detach($0) }, onCancel: { store.media.cancel($0) })
+                                       onFullQuality: { store.setFullQuality($0, for: owner) },
+                                       onRemove: { store.detach($0, for: owner) }, onCancel: { store.media.cancel($0) })
                     }
-                    Composer(text: draft, name: assistant?.name ?? "", hasFiles: !composer.files.isEmpty,
+                    // It stays with the keyboard open: a tap puts the keyboard away.
+                    if voiceOrigin == nil, store.voiceOrigin == nil, !requestingMicrophone,
+                       !encodingVoice, heldVoice == nil, let row = snapshot.current {
+                        AIChoiceCapsule(row: row) { destination in
+                            guard unobstructed, origin.current(in: store) else { return }
+                            switch destination {
+                            case .ai(let page):
+                                guard page.anchor.visible(in: store) else { return }
+                                show(.ai(page.context, page.request, row), from: origin)
+                            case .aiProvider(let anchor):
+                                show(.provider(anchor, nil), from: origin)
+                            }
+                        }
+                    }
+                    Composer(text: draft(for: owner), name: assistant?.name ?? "", hasFiles: !composer.files.isEmpty,
                              isPreparing: !preparing.isEmpty,
                              canTakePhoto: CameraPicker.isAvailable,
                              onSend: {
-                                 // (Media slice) an original over 50 MB with "Full
-                                 // quality" on: asked first.
-                                 if store.composer.fullQualityTooLarge { askingCompressed = true } else { store.sendComposed() }
+                                 presentation.interrupt()
+                                 guard let owner, let draft = store.composer(for: owner) else {
+                                     store.reportCancellation()
+                                     return
+                                 }
+                                 if draft.fullQualityTooLarge {
+                                     compression = Compression(owner: owner, draft: draft)
+                                 } else { store.sendComposed(for: owner) }
                              },
-                             onRecord: { startRecording() },
-                             onLibrary: { chooseMedia() },
+                             onRecord: {
+                                 guard !covered, canNavigate, origin.current(in: store), store.standsInChat(owner) else { return }
+                                 presentation.interrupt()
+                                 startRecording()
+                             },
+                             onLibrary: {
+                                 presentation.interrupt()
+                                 chooseMedia(in: place)
+                             },
                              onCamera: {
-                                 pickOrigin = store.beginPicking()
+                                 presentation.interrupt()
+                                 cameraOrigin = place
                                  takingPhoto = true
                              },
-                             onFile: { chooseFile() })
+                             onFile: {
+                                 presentation.interrupt()
+                                 chooseFile(in: place)
+                             }, focused: $composing)
+                        .id(place)
                 }
             }
             .padding(.horizontal, 12)
@@ -152,96 +380,104 @@ struct ChatScreen: View {
             .padding(.bottom, 6)
             .background(Palette.paper)
         }
-        .sheet(item: $sheet) { item in
-            switch item {
-            case .status: StatusSheet(openSettings: { sheet = .settings($0.rawValue) }, askToStop: route.screen == "stopconfirm")
-            case .settings(let page): SettingsScreen(initialName: page, onAddAssistant: { sheet = .scanner })
-            case .assistants: AssistantsSheet(onAdd: { sheet = .scanner })
-            case .scanner: ScannerScreen(onDone: { paired in
-                sheet = nil
-                if paired { onPaired() }
-            })
+        .allowsHitTesting(!covered)
+        .accessibilityHidden(covered)
+        .overlay {
+            ZStack { drawerOverlay(snapshot) }
+        }
+
+        let chat = presenting(layout, origin: origin)
+
+        let chatPlaces: [String] = store.assistants.compactMap { $0.chatTarget?.place }
+        let media = chat.photosPicker(
+            isPresented: $choosingPhotos, selection: photoSelection(in: photoOrigin),
+            maxSelectionCount: PickedFile.maximumCount,
+            matching: .any(of: [.images, .videos]), preferredItemEncoding: .current
+        )
+        .onChange(of: chatPlaces) { _, places in
+            store.cancelInvalidMedia()
+            if let request = compression, let place = request.owner.place, !places.contains(place) {
+                compression = nil
+                store.reportCancellation()
             }
         }
-        .onChange(of: sheet?.id) { _, opened in
-            sheetFor = opened == nil ? nil : store.currentID
-        }
-        .onChange(of: store.assistants.map(\.id)) { _, ids in
-            guard let sheetFor, !ids.contains(sheetFor) else { return }
-            switch sheet {
-            case .settings?, .status?: sheet = nil
-            default: break
-            }
-        }
-        // (Round 3, R3-2) Status is about a connected assistant: it closes
-        // when the pairing ends and the chat stays (a plain unpair). Settings
-        // shows the kept chat's own page then (`KeptChatSettings`).
-        .onChange(of: store.current?.state.isDisconnected == true) { _, disconnected in
-            guard disconnected, sheetFor == store.currentID, case .status? = sheet else { return }
-            sheet = nil
-        }
-        // (Media slice) photos and videos, prepared in the media queue.
-        .photosPicker(isPresented: $choosingPhotos, selection: $photoItems, maxSelectionCount: PickedFile.maximumCount,
-                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
-        .onChange(of: photoItems) { _, items in
-            guard !items.isEmpty else { return }
-            photoItems = []
-            // For the chat the picker was opened in, or for none.
-            guard let origin = pickOrigin else { return }
-            pickOrigin = nil
-            for item in items {
-                let job = FilePicking.work(for: item)
-                store.prepare(name: job.name, kind: job.kind, origin: origin, work: job.work)
-            }
-        }
-        // (Media slice) the work of a chat that is no longer on the screen stops.
-        .onChange(of: store.composerPlace) { _, place in
-            store.media.keep(only: place)
+        .onChange(of: store.composerPlace) { _, _ in
+            // Let preparation and already submitted sends finish for their
+            // owner. Never keep a hidden microphone recording another chat:
+            // what was said so far waits in the composer of its own chat.
             store.voice.stop()
+            if let voiceOrigin, !store.stillRecording(voiceOrigin), !encodingVoice, heldVoice == nil {
+                if recorder.startedAt != nil, store.recordingOwner(voiceOrigin) != nil {
+                    keep(voiceOrigin)
+                } else {
+                    cancelCapture()
+                    store.reportCancellation()
+                }
+            }
+        }
+        .onChange(of: store.voiceOrigin) { _, current in
+            if current == nil {
+                heldVoice = nil
+                if !encodingVoice, voiceOrigin != nil { cancelCapture() }
+            }
         }
         // (Media slice) a voice note plays only while its chat is on the
         // screen and its message is in it.
         .onChange(of: VoiceBubble.keys(in: messages)) { _, keys in store.voice.keep(only: keys) }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            presentation.settingsActivity(active: phase == .active, background: phase == .background)
             if store.isLive { store.voice.setDisplayActive(phase == .active, timer: .shared) }
+            if phase != .active {
+                if let drawer { closeDrawer(drawer) }
+                presentation.interrupt()
+            }
         }
         .onChange(of: activeVoiceID, initial: true) { _, id in
             recorder.display?.setActive(id != nil)
         }
         .onDisappear {
+            presentation.interrupt()
             recorder.display?.setActive(false)
+            if let voiceOrigin, !encodingVoice, store.recordingOwner(voiceOrigin) == nil {
+                cancelCapture()
+            }
             store.voice.stop()
         }
-        .alert(Text(refusalWords), isPresented: refusalShown) {
+
+        let alerts = media.alert(Text(refusalWords), isPresented: refusalShown) {
             Button("OK", role: .cancel) { }
         }
         // (Build 5) a voice note recorded with a file too large at full quality.
         .alert(Text("Too large at full quality"), isPresented: heldVoiceShown, presenting: heldVoice) { held in
-            Button("Send compressed") { store.finishRecording(held.note, origin: held.origin, compressTooLarge: true) }
-            Button("Send the voice note alone") { store.finishRecording(held.note, origin: held.origin, voiceOnly: true) }
+            Button("Send compressed") {
+                store.keepWhileOffline(held.note, origin: held.origin)
+                store.finishRecording(held.note, origin: held.origin, compressTooLarge: true)
+            }
+            Button("Send the voice note alone") {
+                store.keepWhileOffline(held.note, origin: held.origin)
+                store.finishRecording(held.note, origin: held.origin, voiceOnly: true)
+            }
         } message: { _ in
             Text("At full quality, a file is larger than 50 MB and cannot be sent. Send it compressed with your voice note, or send the voice note alone?")
         }
-        .alert(Text("Too large at full quality"), isPresented: $askingCompressed) {
-            Button("Send compressed") { store.sendComposed(compressTooLarge: true) }
+        .alert(Text("Too large at full quality"), isPresented: compressionShown, presenting: compression) { request in
+            Button("Send compressed") {
+                store.sendComposed(for: request.owner, compressTooLarge: true, expected: request.draft)
+            }
             Button("Cancel", role: .cancel) { }
-        } message: {
+        } message: { _ in
             Text("At full quality, a file is larger than 50 MB and cannot be sent. Send it compressed instead?")
         }
-        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            for url in urls {
-                let picked = FilePicking.file(url)
-                if let file = picked.file { store.attach(file) }
-                else if picked.tooLarge { tooLargeShown = true }
-            }
+
+        alerts.fileImporter(
+            isPresented: $choosingFile, allowedContentTypes: [.item], allowsMultipleSelection: true
+        ) { [origin = fileOrigin] result in
+            importFiles(result, in: origin)
         }
-        .fullScreenCover(isPresented: $takingPhoto) {
+        .fullScreenCover(isPresented: $takingPhoto) { [origin = cameraOrigin] in
             CameraPicker { image in
                 takingPhoto = false
-                let origin = pickOrigin
-                pickOrigin = nil
-                if let image, let origin { store.prepare(name: "photo.jpg", kind: .photo, origin: origin, work: FilePicking.work(for: image)) }
+                if let image { store.prepare(name: "photo.jpg", kind: .photo, origin: origin, work: FilePicking.work(for: image)) }
             }
             .ignoresSafeArea()
         }
@@ -249,22 +485,33 @@ struct ChatScreen: View {
             Button("OK", role: .cancel) { }
         }
         .alert(Text("Briglia may not use the microphone. You can allow it in Settings."), isPresented: $microphoneRefused) {
+            Button("Open iPhone Settings") { SystemSettings.open() }
             Button("OK", role: .cancel) { }
         }
         .onAppear(perform: applyRoute)
     }
 
+    private func importFiles(_ result: Result<[URL], Error>, in origin: String) {
+        guard case .success(let urls) = result else { return }
+        for url in urls {
+            let picked = FilePicking.file(url)
+            if let file = picked.file { store.attachPrepared(file, place: origin) }
+            else if picked.tooLarge { tooLargeShown = true }
+        }
+    }
+
     /// The Files picker; in the laboratory (DEBUG, `-labPickFile <path>`)
     /// that file is chosen instead (the system's picker runs outside the
     /// app, where an interface test cannot reliably reach).
-    private func chooseFile() {
+    private func chooseFile(in origin: String) {
         #if DEBUG
         if let path = UserDefaults.standard.string(forKey: "labPickFile") {
             let picked = FilePicking.file(URL(fileURLWithPath: path))
-            if let file = picked.file { store.attach(file) } else { tooLargeShown = picked.tooLarge }
+            if let file = picked.file { store.attachPrepared(file, place: origin) } else { tooLargeShown = picked.tooLarge }
             return
         }
         #endif
+        fileOrigin = origin
         choosingFile = true
     }
 
@@ -276,13 +523,22 @@ struct ChatScreen: View {
     }
     @State private var heldVoice: HeldVoice?
     private var heldVoiceShown: Binding<Bool> {
-        Binding(get: { heldVoice != nil }, set: { if !$0 { heldVoice = nil } })
+        Binding(get: { heldVoice.map { store.stillRecording($0.origin) } ?? false },
+                set: { if !$0 { heldVoice = nil } })
     }
 
     @State private var tooLargeShown = false
     @State private var microphoneRefused = false
     /// (Media slice) "Send compressed?" for an original over 50 MB.
-    @State private var askingCompressed = false
+    private struct Compression {
+        let owner: AssistantTarget
+        let draft: ComposerState
+    }
+    @State private var compression: Compression?
+    private var compressionShown: Binding<Bool> {
+        Binding(get: { compression != nil && compression?.owner == store.target },
+                set: { if !$0 { compression = nil } })
+    }
     #if DEBUG
     /// (Media slice) the laboratory's next prepared photo or video: kept for
     /// the process, not by the view (a redrawn chat screen began again at the
@@ -292,19 +548,30 @@ struct ChatScreen: View {
 
     /// (Media slice) the photo library; in the laboratory (DEBUG,
     /// `-labPickMedia <path>[,<path>…]`) the next of those files instead.
-    private func chooseMedia() {
+    private func chooseMedia(in origin: String) {
         #if DEBUG
         if let list = UserDefaults.standard.string(forKey: "labPickMedia") {
             let paths = list.split(separator: ",").map(String.init)
             guard !paths.isEmpty else { return }
             let job = FilePicking.labWork(path: paths[ChatScreen.labMediaIndex % paths.count])
             ChatScreen.labMediaIndex += 1
-            store.prepare(name: job.name, kind: job.kind, origin: store.beginPicking(), work: job.work)
+            store.prepare(name: job.name, kind: job.kind, origin: origin, work: job.work)
             return
         }
         #endif
-        pickOrigin = store.beginPicking()
+        photoOrigin = origin
         choosingPhotos = true
+    }
+
+    /// The selection belongs to this presentation even if another menu
+    /// opens before its callback. Consume the items once, keeping none.
+    private func photoSelection(in origin: String) -> Binding<[PhotosPickerItem]> {
+        Binding(get: { [] }, set: { items in
+            for item in items {
+                let job = FilePicking.work(for: item)
+                store.prepare(name: job.name, kind: job.kind, origin: origin, work: job.work)
+            }
+        })
     }
 
     private var refusalShown: Binding<Bool> {
@@ -326,14 +593,68 @@ struct ChatScreen: View {
             store.isRecording = true
             return
         }
+        guard !requestingMicrophone, !encodingVoice, heldVoice == nil else { return }
         store.voice.stop()
+        let origin = store.beginRecording()
+        voiceOrigin = origin
+        requestingMicrophone = true
         Task { @MainActor in
-            if await recorder.start() {
-                voiceOrigin = store.beginRecording()
+            defer { requestingMicrophone = false }
+            let started = await recorder.start { store.stillRecording(origin) }
+            guard store.stillRecording(origin) else {
+                if origin == store.voiceOrigin {
+                    cancelCapture()
+                    store.reportCancellation()
+                } else if started { recorder.discard() }
+                return
+            }
+            if started {
                 store.isRecording = true
             } else {
+                cancelCapture()
                 microphoneRefused = true
             }
+        }
+    }
+
+    private func cancelCapture() {
+        if let voiceOrigin, voiceOrigin == store.voiceOrigin { store.cancelRecording() }
+        voiceOrigin = nil
+        recorder.discard()
+    }
+
+    private func keep(_ origin: AppStore.VoiceOrigin) {
+        encodingVoice = true
+        store.sendsPreparing += 1
+        Task { @MainActor in
+            defer {
+                encodingVoice = false
+                store.sendsPreparing -= 1
+            }
+            let note = await recorder.finish()
+            voiceOrigin = nil
+            store.keepRecording(note, origin: origin)
+        }
+    }
+
+    private func encode(_ origin: AppStore.VoiceOrigin) {
+        guard !encodingVoice, store.stillRecording(origin) else { return }
+        encodingVoice = true
+        store.sendsPreparing += 1
+        Task { @MainActor in
+            defer {
+                encodingVoice = false
+                store.sendsPreparing -= 1
+            }
+            let note = await recorder.finish()
+            guard let owner = store.recordingOwner(origin) else { return }
+            if note != nil, store.composer(for: owner)?.fullQualityTooLarge == true {
+                heldVoice = HeldVoice(note: note, origin: origin)
+                return
+            }
+            voiceOrigin = nil
+            store.keepWhileOffline(note, origin: origin)
+            store.finishRecording(note, origin: origin)
         }
     }
 
@@ -344,9 +665,9 @@ struct ChatScreen: View {
 
     private func applyRoute() {
         switch route.screen {
-        case "status", "stopconfirm": sheet = .status
-        case "settings": sheet = .settings(route.page)
-        case "assistants": sheet = .assistants
+        case "status", "stopconfirm": presentation.open(.status, from: ChatOrigin(store), in: store)
+        case "settings": presentation.open(.settings(route.page), from: ChatOrigin(store), in: store)
+        case "assistants": openDrawer(for: ChatOrigin(store))
         case "recording": store.isRecording = true
         case "typing": store.composerText = L("Also check which one has the longer warranty.")
         default: break
@@ -358,84 +679,68 @@ struct ChatScreen: View {
 
 struct ChatHeader: View {
     let assistant: Assistant?
-    let canSwitch: Bool
+    let panel: AssistantPanel
+    let covered: Bool
     var onTitle: () -> Void
     var onSettings: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @AccessibilityFocusState private var titleFocused: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Button(action: onTitle) {
-                HStack(spacing: 10) {
-                    Avatar(accent: assistant?.accent ?? .chestnut, size: 38)
+                HStack(spacing: 9) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.backward")
+                            .font(.body.weight(.semibold))
+                            .accessibilityHidden(true)
+                        AssistantUnreadBadge(count: panel.otherUnread, otherChats: true)
+                    }
+                    .frame(minWidth: 32)
+                    if !typeSize.isAccessibilitySize {
+                        AssistantPortrait(portrait: panel.current?.portrait,
+                                          accent: assistant?.accent ?? .chestnut, size: 38,
+                                          kept: panel.current?.state == .disconnected)
+                    }
                     VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            Text(assistant?.name ?? "Briglia").font(.headline).foregroundStyle(Palette.ink)
-                            if canSwitch {
-                                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(Palette.inkFaint)
-                            }
+                        Text(panel.current?.name ?? assistant?.name ?? "Briglia")
+                            .font(.headline).lineLimit(1)
+                        if let computer = panel.subtitle {
+                            Text(computer).font(.caption.weight(.medium))
+                                .foregroundStyle(Palette.inkSoft).lineLimit(1)
                         }
-                        StateLine(state: assistant?.state ?? .idle)
+                        AssistantStateLabel(state: panel.current?.state ?? .unknown, legacyHeader: !panel.listsCurrent)
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     }
                 }
+                .foregroundStyle(Palette.ink)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canSwitch)
+            .accessibilityHint(Text("Opens the assistant list"))
             .accessibilityIdentifier("chat.title")
-            Spacer()
+            .accessibilityFocused($titleFocused)
+            .onChange(of: covered) { _, hidden in
+                if !hidden { titleFocused = true }
+            }
+            Spacer(minLength: 0)
             Button(action: onSettings) {
                 Image(systemName: "gearshape")
                     .font(.body.weight(.medium))
                     .foregroundStyle(Palette.ink)
                     .frame(width: 40, height: 40)
                     .background(Palette.sunken, in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(Text("Settings"))
             .accessibilityIdentifier("chat.settings")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .background(Palette.paper)
         .overlay(alignment: .bottom) { Rectangle().fill(Palette.line).frame(height: 0.5) }
-    }
-}
-
-struct StateLine: View {
-    let state: AssistantState
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).font(.caption).foregroundStyle(Palette.inkSoft).lineLimit(1)
-        }
-    }
-
-    private var color: Color {
-        switch state {
-        case .idle: Palette.ok
-        case .working: Palette.chestnut
-        case .unknown, .offline, .connecting, .disconnected: Palette.inkFaint
-        }
-    }
-
-    private var text: LocalizedStringKey {
-        switch state {
-        case .idle: "Ready"
-        case .unknown: "Not known yet"
-        case .working: "Working"
-        case .offline: "Computer offline"
-        case .connecting: "Connecting…"
-        case .disconnected: "No longer connected"
-        }
-    }
-}
-
-struct DayLabel: View {
-    let text: LocalizedStringKey
-    var body: some View {
-        Text(text)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(Palette.inkFaint)
-            .frame(maxWidth: .infinity)
     }
 }
 
@@ -488,6 +793,7 @@ struct ActivityBar: View {
 /// goes on below).
 struct DisconnectedBar: View {
     let name: String
+    let canScan: Bool
     var onScan: () -> Void
 
     var body: some View {
@@ -500,11 +806,13 @@ struct DisconnectedBar: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            Button(action: onScan) {
-                Label("Scan a new code", systemImage: "qrcode.viewfinder")
+            if canScan {
+                Button(action: onScan) {
+                    Label("Scan a new code", systemImage: "qrcode.viewfinder")
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .accessibilityIdentifier("chat.scan")
             }
-            .buttonStyle(PrimaryButtonStyle())
-            .accessibilityIdentifier("chat.scan")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -515,10 +823,17 @@ struct DisconnectedBar: View {
 }
 
 struct OfflineBanner: View {
+    @Environment(AppStore.self) private var store
+    var symbol = "wifi.slash"
+    /// Nil: the computer can't be reached.
+    var text: String?
+
     var body: some View {
+        let text = self.text ?? AssistantObstacle(in: store)?.endedText
+            ?? L("Your computer can't be reached. Messages wait here and are sent when it's back.")
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: "wifi.slash").font(.subheadline).foregroundStyle(Palette.warn)
-            Text("Your computer can't be reached. Messages wait here and are sent when it's back.")
+            Image(systemName: symbol).font(.subheadline).foregroundStyle(Palette.warn).accessibilityHidden(true)
+            Text(verbatim: text)
                 .font(.footnote)
                 .foregroundStyle(Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -544,7 +859,7 @@ struct Composer: View {
     var onLibrary: () -> Void = { }
     var onCamera: () -> Void = { }
     var onFile: () -> Void = { }
-    @FocusState private var focused: Bool
+    @FocusState.Binding var focused: Bool
 
     private var hasText: Bool { hasFiles || isPreparing || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     /// (Build 5, owner request of 2026-12-06) the microphone stays beside
@@ -671,6 +986,7 @@ struct RecordingBar: View {
 
 struct EmptyChat: View {
     let name: String
+    let portrait: AssistantPanel.Portrait?
     var onSuggestion: (String) -> Void
     private let suggestions = ["What can you do for me?", "What's on my calendar tomorrow?", "Summarise today's email."]
 
@@ -690,7 +1006,7 @@ struct EmptyChat: View {
         VStack(spacing: 0) {
             Spacer(minLength: picture ? 20 : 8)
             if picture {
-                Image("MascotFull")
+                Image(portrait.map { $0 == .bree ? "MascotFull" : $0.still } ?? "MascotFull")
                     .resizable()
                     .scaledToFit()
                     .frame(height: 210)

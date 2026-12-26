@@ -151,6 +151,21 @@ final class RelayHub {
         var nextAt: Int64?
     }
 
+    /// One accepted hello. Only tickets submitted during this session can
+    /// qualify a socket, even if an old ticket echoes the same challenge.
+    private struct PresenceSession {
+        let recipient: LinkPublicKey
+        let challenge: String
+        let wipe: Int64
+        var pending: Set<String> = []
+        var connections: [Int: Int] = [:] // line -> socket serial
+        var accepted: Transmission?
+        var replay: String?
+        var said: String?
+        var wrapID: String?
+    }
+
+    private var presence: PresenceSession?
     private let identity: LinkSecretKey
     private let factory: any RelaySocketFactory
     private let timing: Timing
@@ -256,6 +271,7 @@ final class RelayHub {
     /// yet: it then starts resting.
     func rest(now: LinkTime) -> [Event] {
         guard !ended else { return [] }
+        endPresenceSession()
         resting = true
         let now = now.milliseconds
         for index in lines.indices {
@@ -308,6 +324,7 @@ final class RelayHub {
     func shut() {
         open = false
         ended = true
+        presence = nil
         for index in lines.indices {
             lines[index].socket?.close()
             lines[index].socket = nil
@@ -427,6 +444,8 @@ final class RelayHub {
         }
         lines[index].phase = .waiting(until: now + wait)
         lines[index].handed = [:]
+        presence?.connections[index] = nil
+        if upCount == 0 { endPresenceSession() }
         for key in order {
             guard tickets[key]?.awaiting[index] != nil else { continue }
             tickets[key]?.awaiting[index] = nil
@@ -536,21 +555,90 @@ final class RelayHub {
 
     /// Hands an event to one relay. False: its session did not take it.
     private func hand(_ event: NostrEvent, to index: Int, ticket: String?, transmission: Transmission?, now: Int64) -> Bool {
-        guard open, lines[index].isUp else { return false }
+        guard open, lines[index].isUp, let socket = lines[index].socket else { return false }
         let outputs = lines[index].session.publish(event)
-        guard !outputs.isEmpty else { return false }
+        var sent = false
+        for case .transmit(let frame) in outputs {
+            socket.send(frame)
+            sent = true
+        }
+        guard sent else { return false }
         lines[index].handed[event.id] = (at: now, ticket: ticket, transmission: transmission)
-        for case .transmit(let frame) in outputs { lines[index].socket?.send(frame) }
         return true
+    }
+
+    // MARK: Presence
+
+    var presenceSaid: String? { presence?.said }
+
+    func beginPresenceSession(recipient: LinkPublicKey, challenge: String, wipe: Int64) {
+        endPresenceSession()
+        guard open, upCount > 0 else { return }
+        presence = PresenceSession(recipient: recipient, challenge: challenge, wipe: wipe)
+    }
+
+    func endPresenceSession() {
+        abandonPresence()
+        // Only a handoff requested here for a late relay belongs to
+        // presence. The link's own publishes keep their usual lifetime.
+        if let key = presence?.replay { retire(key) }
+        presence = nil
+    }
+
+    /// A relay may still be holding the previous state for an auth retry.
+    private func abandonPresence() {
+        guard let id = presence?.wrapID else { return }
+        for index in lines.indices where lines[index].handed[id] != nil {
+            lines[index].handed[id] = nil
+            lines[index].session.abandon(id)
+        }
+        presence?.wrapID = nil
+    }
+
+    private func handedReconciliation(to index: Int) -> Bool {
+        lines[index].isUp && presence?.connections[index] == lines[index].serial
+    }
+
+    /// Called from upkeep, including immediately after each durable turn.
+    /// Keep only the desired state in the host until a socket can take it.
+    func preparePresence(_ state: String, now: LinkTime) -> Bool {
+        guard open, let session = presence, session.said != state else { return false }
+        abandonPresence()
+        if !session.connections.isEmpty {
+            return lines.indices.contains { handedReconciliation(to: $0) && lines[$0].session.kept < RelaySession.maximumAwaiting }
+        }
+        // A late relay may be all that's left of a still-live session.
+        // If publication already ended the ticket, give that same durable
+        // rumor a normal turn on the remaining connection. Never revive
+        // a withdrawn ticket or displace another publish for this.
+        if session.pending.isEmpty, let accepted = session.accepted, order.count < Self.maximumTickets {
+            transmit(accepted, now: now)
+            presence?.replay = Self.key(of: accepted)
+        }
+        return false
     }
 
     func transmit(_ transmission: Transmission, now: LinkTime) {
         guard open else { return }
         let now = now.milliseconds
+        // Inspect only the phone's own unnumbered controls, never socket
+        // frames. A link retry can have a new timestamp, position and id.
+        let control = transmission.unnumberedControl
         guard transmission.delivery == .durable else {
+            let state = control?.type == .presence ? control?.text("state") : nil
+            if let state {
+                guard presence?.recipient == transmission.recipient, presenceSaid != state,
+                      lines.indices.contains(where: handedReconciliation(to:)) else { return }
+            }
             guard let wrap = wrapped(transmission, now: now) else { return }
             var taken = false
-            for index in lines.indices where hand(wrap, to: index, ticket: nil, transmission: transmission, now: now) { taken = true }
+            for index in lines.indices where state == nil || handedReconciliation(to: index) {
+                if hand(wrap, to: index, ticket: nil, transmission: transmission, now: now) { taken = true }
+            }
+            if taken, let state {
+                presence?.wrapID = wrap.id
+                presence?.said = state
+            }
             if !taken { counters.ephemeralUnsent += 1 }
             return
         }
@@ -565,6 +653,10 @@ final class RelayHub {
             counters.ticketsDropped += 1
         }
         tickets[key] = Ticket(transmission: transmission)
+        if let session = presence, transmission.recipient == session.recipient, control?.type == .reconcile,
+           control?.text("echo") == session.challenge, control?.number("wipe") == session.wipe {
+            presence?.pending.insert(key)
+        }
         order.append(key)
         attempt(key)
     }
@@ -594,13 +686,19 @@ final class RelayHub {
     private func launch(_ key: String, now: Int64) -> Bool {
         guard open, let ticket = tickets[key], ticket.awaiting.isEmpty else { return false }
         guard let wrap = wrapped(ticket.transmission, now: now) else {
-            retire(key)
+            // The late relay's copy was already wrapped successfully
+            // once. Back off on failure instead of posting another turn.
+            if presence?.replay == key { reschedule(key, now: now) }
+            else { retire(key) }
             return false
         }
         tickets[key]?.wraps += 1
         tickets[key]?.nextAt = nil
         var awaiting: [Int: String] = [:]
-        for index in lines.indices where hand(wrap, to: index, ticket: key, transmission: ticket.transmission, now: now) { awaiting[index] = wrap.id }
+        for index in lines.indices where hand(wrap, to: index, ticket: key, transmission: ticket.transmission, now: now) {
+            awaiting[index] = wrap.id
+            if presence?.pending.contains(key) == true { presence?.connections[index] = lines[index].serial }
+        }
         tickets[key]?.awaiting = awaiting
         // No relay's session could take it: it is made again after its delay.
         if awaiting.isEmpty { reschedule(key, now: now) }
@@ -619,6 +717,10 @@ final class RelayHub {
     private func settle(_ eventID: String, accepted: Bool, relay index: Int, now: Int64) {
         guard let entry = lines[index].handed.removeValue(forKey: eventID) else { return }
         lines[index].silences = 0
+        // Not kept or sent again, but whoever asked waits from here.
+        if accepted, entry.ticket == nil, let question = entry.transmission, question.unnumberedControl?.type == .stateGet {
+            self.accepted.append(question)
+        }
         guard let key = entry.ticket, let ticket = tickets[key], ticket.awaiting[index] == eventID else { return }
         if accepted {
             // Published. The other relays that have this wrap are left to
@@ -626,6 +728,7 @@ final class RelayHub {
             // silent is still found silent (`upkeep`).
             counters.published += 1
             self.accepted.append(ticket.transmission)
+            if presence?.pending.contains(key) == true { presence?.accepted = ticket.transmission }
             retire(key, withdrawn: false)
             return
         }
@@ -639,6 +742,8 @@ final class RelayHub {
     /// answer theirs.
     private func retire(_ key: String, withdrawn: Bool = true) {
         guard let ticket = tickets.removeValue(forKey: key) else { return }
+        presence?.pending.remove(key)
+        if presence?.replay == key { presence?.replay = nil }
         order.removeAll { $0 == key }
         ready.removeAll { $0 == key }
         guard withdrawn else { return }
@@ -660,6 +765,7 @@ final class RelayHub {
             counters.ticketsWithdrawn += 1
         }
         giveUpHanded { LinkText.same($0.recipient.hex, recipient.hex) }
+        if presence?.recipient == recipient { endPresenceSession() }
     }
 
     /// Transmissions of this kind are withdrawn, wherever the hub still
@@ -670,6 +776,7 @@ final class RelayHub {
     /// would transmit its copy once more after authentication). (The
     /// owner asks again for what it wants published after all.)
     func withdraw(where matches: (Transmission) -> Bool) {
+        if let accepted = presence?.accepted, matches(accepted) { presence?.accepted = nil }
         for key in order where tickets[key].map({ matches($0.transmission) }) == true {
             counters.ticketsWithdrawn += 1
             retire(key)
@@ -715,5 +822,12 @@ final class RelayHub {
             counters.deletionsRequested += 1
             for index in lines.indices { _ = hand(event, to: index, ticket: nil, transmission: nil, now: now) }
         }
+    }
+}
+
+extension Transmission {
+    var unnumberedControl: ControlMessage? {
+        guard rumor.kind == LinkEnvelope.controlKind, rumor.tagValues("seq").isEmpty else { return nil }
+        return try? ControlMessage(content: rumor.content)
     }
 }

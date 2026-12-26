@@ -3,6 +3,7 @@ import SwiftUI
 /// Opens a given screen and state directly, for screenshots and review:
 ///   -screen welcome|scanner|paired|chat|empty|typing|recording|status|stopconfirm|settings|assistants
 ///   -state idle|working|offline      -scrollTo <message index>
+///   -computers one|several|two|… (`SampleComputers`): with their assistants
 ///   -page status|model|memory|… (any SettingsPage), or a review state of the
 ///   provider flow: addprovider|addkey|addkeychecking|addkeyfailed|addmodel|
 ///   chatgpt|chatgptwaiting|addserver|providerdetail
@@ -56,90 +57,149 @@ struct BrigliaApp: App {
     /// (Push slice) Apple's push callbacks (`PushCenter.swift`).
     @UIApplicationDelegateAdaptor(BrigliaAppDelegate.self) private var appDelegate
     private let route = DebugRoute.current
-    @State private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
-    private let live: LiveLink?
+    private enum Launch {
+        case checking
+        case installed(AppStore, AssistantLinkRouter?)
+    }
+    @State private var launch: Launch = .checking
 
-    init() {
+    // Keep the store, its consent gate and the router together across scene
+    // creation. A later scene must not replace the router's change observer.
+    // The joint tests act on this same store.
+    @MainActor static let installation: (AssistantLinkRouter, AppStore) = {
+        let consent = ScannerConsent()
+        weak var owner: AppStore?
+        let router = AssistantLinkRouter.application(
+            deviceName: UIDevice.current.name, consent: consent.consume,
+            sendsPreparing: { (owner?.sendsPreparing ?? 0) > 0 }, scanner: consent)
+        let store = AppStore(link: router, isLive: true, scannerConsent: consent, memory: .standard)
+        owner = store
+        StagedSignal.listen()
+        NotificationTap.shared.follow(store)
+        router.connectPushService()
+        router.startAppEnrollment()
+        return (router, store)
+    }()
+
+    private static let mediaStartup = Task.detached(priority: .userInitiated) { prepareMedia() }
+
+    nonisolated private static func prepareMedia() {
         // (Media slice) what a photo or video job interrupted by a crash left
         // in the scratch folder: before any job can begin.
         MediaScratch.sweep()
         // (Media slice) and the named copies a viewer or Quick Look was given.
         NamedCopies.sweep()
+    }
+
+    @MainActor private func selectLaunch() async {
+        await Self.mediaStartup.value
+        guard !Task.isCancelled, case .checking = launch else { return }
         #if DEBUG
         // The sample data: a debug build with `-link demo` only.
-        let route = DebugRoute.current
         if !route.live {
-            live = nil
+            if let store = SampleComputers.store() {
+                launch = .installed(store, store.scannerRouter)
+                return
+            }
             let fresh = (route.page ?? "").hasPrefix("add") || (route.page ?? "").hasPrefix("chatgpt")
             let link = MockLink(scenario: route.scenario, freshProviders: fresh)
             if UserDefaults.standard.bool(forKey: "pending") { link.showWaitingChange() }
-            _store = State(initialValue: AppStore(link: link))
+            launch = .installed(AppStore(link: link), nil)
             return
         }
         #endif
-        do {
-            // The real link layer (TestFlight prep: the default; a release
-            // build has no other).
-            let link = LiveLink(deviceName: UIDevice.current.name)
-            #if DEBUG
-            if let code = UserDefaults.standard.string(forKey: "pairCode") { link.pairForTesting(code: code) }
-            #endif
-            live = link
-            // (Build 5) "Add to Briglia": told when the extension staged something.
-            StagedSignal.listen()
-            // (Build 5) the extra time behind, from the system.
-            link.backgroundFlush = BackgroundFlush(system: .application)
-            // (Push slice) a build without a push service: nothing happens.
-            link.attachPushService()
-            let appStore = AppStore(link: link, isLive: true)
-            // (Build 5, Codex round 3) a voice note being encoded after Send.
-            link.sendsPreparing = { [weak appStore] in (appStore?.sendsPreparing ?? 0) > 0 }
-            _store = State(initialValue: appStore)
-        }
+        let (router, store) = Self.installation
+        launch = .installed(store, router)
     }
 
     var body: some Scene {
         WindowGroup {
-            RootView(route: route)
-                .environment(store)
+            LaunchWindow(route: route, launch: launch, scenePhase: scenePhase, select: selectLaunch)
                 .tint(Palette.chestnut)
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
-                        live?.foreground()
-                        PushCenter.shared.foreground()
+        }
+    }
+
+    // Keep cold file opens with their window until there is a destination.
+    @MainActor
+    private struct LaunchWindow: View {
+        let route: DebugRoute
+        let launch: Launch
+        let scenePhase: ScenePhase
+        let select: @MainActor () async -> Void
+        @State private var pending: [URL] = []
+
+        var body: some View {
+            switch launch {
+            case .checking:
+                ProgressView("Opening Briglia…")
+                    .onOpenURL { if $0.isFileURL { pending.append($0) } }
+                    .task { await select() }
+            case .installed(let store, let live):
+                RootView(route: route, pending: $pending)
+                    .environment(store)
+                    .onAppear {
+                        if scenePhase == .background { live?.background() }
                     }
-                    // (Engine-sync slice) the computer's wake-up rule reads it.
-                    if phase == .background { live?.background() }
-                }
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .active {
+                            live?.foreground()
+                            PushCenter.shared.foreground()
+                        }
+                        // (Engine-sync slice) the computer's wake-up rule reads it.
+                        if phase == .background {
+                            store.scannerConsent?.active?.close()
+                            live?.background()
+                        }
+                    }
+            }
         }
     }
 }
 
+@MainActor
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
     let route: DebugRoute
-    @State private var scanning = false
-    @State private var justPaired = false
+    private struct Scan: Identifiable { let id = UUID() }
+    @State private var scan: Scan?
+    @State private var justPaired: AssistantTarget?
     /// (Build 5) what could not be added of what was shared.
     @State private var shareProblem: String?
-    /// (Build 5, Codex round 1, finding 3) files opened in Briglia before the
-    /// link had read its storage (a cold launch): kept until it has.
-    @State private var waitingOpens: [URL] = []
+    @Binding private var pending: [URL]
+    @State private var waitingOpens = DirectOpens()
+    @State private var inFrontSince = ContinuousClock().now
 
-    /// (Build 5) changes whenever the connected assistants or their chats do.
-    private var shareTargetsKey: String {
-        // (Codex round 1, finding 3) the assistant on the screen too: choosing
-        // the paired one takes in what waits for it.
-        (store.stateKnown ? "known:" : "unknown:") + store.currentID + ":"
-            + store.assistants.filter { !$0.state.isDisconnected }.map { store.place(of: $0.id) + "=" + $0.name }.joined(separator: ",")
+    init(route: DebugRoute, pending: Binding<[URL]> = .constant([])) {
+        self.route = route
+        _pending = pending
+    }
+
+    private var shareTargetsKey: ShareIntake.TargetsKey { .init(store) }
+
+    private var canOpen: Bool {
+        scenePhase == .active && store.isLive && scan == nil && !showingPairing
+            && route.screen != "scanner" && route.screen != "paired"
+            && store.voiceOrigin == nil && !store.isRecording && store.pairing == nil
+            && store.scannerConsent?.active?.asking != true && store.notice == nil && shareProblem == nil
     }
 
     /// (Build 5) only in front, on the real link, with a chat to take it.
     private func takeShared() {
         guard scenePhase == .active, store.isLive, chatShown else { return }
+        // What was shared to another chat opens that chat: only on coming to
+        // the front, and never over a sheet, a question or a tapped alert.
+        if canOpen, inFrontSince.duration(to: .now) < .seconds(10), nothingPresented, !NotificationTap.shared.isWaiting,
+           let chat = ShareIntake.waitingChat(store: store, root: SharedStaging.root()) {
+            store.selectChat(chat)
+        }
         say(ShareIntake.takeIn(store: store, root: SharedStaging.root()))
+    }
+
+    private var nothingPresented: Bool {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .allSatisfy { $0.keyWindow?.rootViewController?.presentedViewController == nil }
     }
 
     private func say(_ report: ShareIntake.Report) {
@@ -150,70 +210,63 @@ struct RootView: View {
         }
     }
 
-    /// Files opened in Briglia that waited for the link (finding 3).
     private func openWaiting() {
-        guard store.stateKnown, !waitingOpens.isEmpty else { return }
-        let urls = waitingOpens
-        waitingOpens = []
-        for url in urls { opened(url) }
+        // Even while inactive, pin the first roster for pending files.
+        waitingOpens.advance(store: store, root: SharedStaging.root(), active: canOpen)
     }
 
     private func opened(_ url: URL) {
-        guard store.isLive else { return }
-        if url.isFileURL {
-            // A cold launch: the link has not read its storage yet, so whether
-            // there is a pairing is not known. The file waits, untouched.
-            guard store.stateKnown else {
-                waitingOpens.append(url)
-                return
-            }
-            guard store.current.map({ !$0.state.isDisconnected }) == true else {
-                if url.path.contains("/Documents/Inbox/") { try? FileManager.default.removeItem(at: url) }
-                shareProblem = L("Connect Briglia to your computer first, then share the file again.")
-                return
-            }
-            var report = ShareIntake.Report()
-            switch ShareIntake.open(fileAt: url, store: store) {
-            case .added: report.files = 1
-            case .full: report.notAdded = 1
-            case .refused: report.refused = 1
-            }
-            say(report)
-            return
-        }
-        // (Build 5) no link of Briglia's own is opened: the share
-        // extension does not open the app. Nothing else is taken.
+        guard store.isLive, url.isFileURL else { return }
+        waitingOpens.receive(url, store: store, root: SharedStaging.root())
+        openWaiting()
     }
 
     /// (Push slice) the chat of a pairing on the real link is on the screen.
     private var chatShown: Bool {
         store.isLive && store.isPaired && route.screen != "paired" && route.screen != "scanner"
-            && !(justPaired && store.hasConnection)
+            && scan == nil && !showingPairing
+    }
+
+    private var showingPairing: Bool {
+        justPaired != nil && justPaired == store.target && store.current?.state.isDisconnected == false
     }
 
     var body: some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: StagedSignal.arrived)) { _ in takeShared() }
+            .onAppear {
+                guard !pending.isEmpty else { return }
+                for url in pending { opened(url) }
+                pending.removeAll()
+            }
+            .onOpenURL { url in opened(url) }
+    }
+
+    private var content: some View {
         Group {
             if route.screen == "scanner" {
                 ScannerScreen(onDone: { _ in })
-            } else if route.screen == "paired" || (justPaired && store.hasConnection) {
-                PairedScreen(onStart: { justPaired = false })
-            } else if store.isPaired, route.screen != "paired" {
+            } else if route.screen == "paired" || showingPairing {
+                PairedScreen(onStart: { justPaired = nil })
+            } else if store.isPaired, scan == nil {
                 // Connected, or a chat the phone keeps of an assistant it
                 // is no longer connected to (read-only).
-                ChatScreen(route: route, onPaired: { justPaired = true })
+                ChatScreen(route: route, onPaired: { justPaired = store.target },
+                           navigation: AssistantNavigation(computers: { store.pairedComputers }))
             } else {
-                WelcomeScreen(onScan: { scanning = true },
+                WelcomeScreen(onScan: { if scan == nil { scan = Scan() } },
                               // The demo is the sample data's. On the real link
                               // layer nothing is paired without a code.
-                              onDemo: store.isLive ? nil : { store.pair(code: "demo") { _ in justPaired = store.isPaired } },
+                              onDemo: store.isLive ? nil : { store.pair(code: "demo") { _ in justPaired = store.target } },
                               // (Only when the screen it was made on is gone:
                               // that screen says it itself while it is up.)
-                              notice: scanning ? nil : store.pairingRemoved)
-                    .fullScreenCover(isPresented: $scanning) {
-                        ScannerScreen(onDone: { paired in
-                            scanning = false
-                            justPaired = paired && store.hasConnection
-                        })
+                              notice: scan == nil ? store.pairingRemoved : nil)
+                    .fullScreenCover(item: $scan) { session in
+                        ScannerScreen(isCurrent: { scan?.id == session.id }, onDone: { paired in
+                            guard scan?.id == session.id else { return }
+                            scan = nil
+                            justPaired = paired ? store.target : nil
+                        }).id(session.id)
                     }
             }
         }
@@ -235,18 +288,129 @@ struct RootView: View {
             openWaiting()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { takeShared() }
+            if phase == .active {
+                inFrontSince = ContinuousClock().now
+                takeShared()
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: StagedSignal.arrived)) { _ in takeShared() }
-        // (Build 5) a file another app opens in Briglia ("Open in Briglia").
-        .onOpenURL { url in opened(url) }
+        // Keep the chooser in this scene, behind any existing sheet or
+        // camera cover. It never replaces a settings or scanner presenter.
+        .onChange(of: canOpen) { _, _ in openWaiting() }
+        .onChange(of: waitingOpens.change) { _, _ in openWaiting() }
+        .overlay {
+            if canOpen, let prompt = waitingOpens.prompt {
+                OpenFilePrompt(prompt: prompt, fileNumber: waitingOpens.fileNumber, choose: { choice in
+                    guard canOpen else { return }
+                    waitingOpens.choose(choice, from: prompt.id, store: store)
+                }, retry: {
+                    if waitingOpens.prompt?.id == prompt.id { openWaiting() }
+                }, dismiss: { waitingOpens.dismiss(prompt.id) }).id(prompt.id)
+            }
+        }
         .alert(shareProblem ?? "", isPresented: Binding(get: { shareProblem != nil }, set: { if !$0 { shareProblem = nil } })) {
             Button("OK") { shareProblem = nil }
         }
         // Something the user asked for and that was not done ("forget",
         // "delete this chat"): said in plain words, whatever screen is up.
         .alert(store.notice ?? "", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.dismissNotice() } })) {
-            Button("OK") { store.dismissNotice() }
+            if let chat = store.unreadableChat, let router = store.scannerRouter {
+                Button("Try again") { Task { await router.retryUnreadable() } }
+                Button("Forget and delete", role: .destructive) { Task { await router.forgetUnreadable(chat) } }
+                Button("Not now", role: .cancel) { store.dismissNotice() }
+            } else {
+                Button("OK") { store.dismissNotice() }
+            }
+        } message: {
+            if let chat = store.unreadableChat { Text(verbatim: explanation(chat)) }
+        }
+    }
+
+    /// What is lost by giving up a chat that can't be opened, and what isn't.
+    private func explanation(_ chat: LinkSlot) -> String {
+        // One that a connected computer lists. Only a new scan of that
+        // computer brings it back.
+        if let name = store.scannerRouter?.nameOfUnreadable(chat) {
+            return String(format: L("If this keeps happening, you can forget %@. Its chat is deleted from this iPhone for good. Nothing is deleted on your computer, which still lists this iPhone. To connect it again, remove the computer from this iPhone and scan its code."),
+                          PairingScanner.displayName(name))
+        }
+        return L("If this keeps happening, you can forget the connection that can't be opened. Its chats are deleted from this iPhone for good. Nothing is deleted on your computer, which still lists this iPhone. Then you can scan the computer's code again.")
+    }
+}
+
+private struct OpenFilePrompt: View {
+    let prompt: DirectOpens.Prompt
+    let fileNumber: String?
+    let choose: (SharedStaging.Choice) -> Void
+    let retry: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        if prompt.content == .preparing {
+            VStack {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Preparing the file…")
+                    Spacer()
+                    Button("Cancel", role: .cancel, action: dismiss)
+                }
+                .padding()
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding()
+                Spacer()
+            }
+        } else {
+            dialog
+        }
+    }
+
+    private var dialog: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea().onTapGesture(perform: dismiss)
+                .accessibilityHidden(true)
+            VStack(spacing: 16) {
+                switch prompt.content {
+                case .choose(let choices):
+                    Text("Add file to a chat").font(.headline)
+                    if let fileNumber { Text(verbatim: fileNumber).font(.subheadline) }
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(choices) { choice in
+                                Button {
+                                    choose(choice)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(verbatim: choice.name).font(.body.weight(.medium))
+                                        Text(verbatim: choice.computer).font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Divider()
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 420)
+                    Button("Cancel", role: .cancel, action: dismiss)
+                case .waiting:
+                    Text("Waiting for the chat list…")
+                    Button("Try again", action: retry)
+                    Button("Cancel", role: .cancel, action: dismiss)
+                case .preparing: EmptyView()
+                case .problem(let message):
+                    Text(verbatim: message)
+                    Button("OK", action: dismiss)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 380)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+            .padding(24)
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape, dismiss)
         }
     }
 }

@@ -40,17 +40,11 @@ struct StatusContent: View {
                 headline(assistant)
 
                 if store.isRemote, store.remote?.loaded != true {
-                    Card {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(String(format: L("Reading %@'s status from your computer…"), assistant?.name ?? ""))
-                                .font(.footnote).foregroundStyle(Palette.inkSoft)
-                        }
-                    }
+                    Card { ReadingNote(text: String(format: L("Reading %@'s status from your computer…"), assistant?.name ?? "")) }
                 }
 
                 if !status.steps.isEmpty {
-                    section(assistant?.state.isWorking == true ? "Right now" : "Last task") {
+                    section(isWorking ? "Right now" : "Last task") {
                         VStack(alignment: .leading, spacing: 9) {
                             ForEach(status.steps) { step in
                                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -146,7 +140,7 @@ struct StatusContent: View {
                             link("Spending today", value: money(status.spendToday), detail: String(format: L("%@ this month"), money(status.spendMonth))) { openSettings(.spending) }
                         }
                         rule
-                        link("Connection", value: assistant?.computer ?? "", detail: String(format: L("Relays online: %d of %d"), status.relaysOnline, status.relaysTotal)) { openSettings(.connection) }
+                        link("Connection", value: store.computerName, detail: String(format: L("Relays online: %d of %d"), status.relaysOnline, status.relaysTotal)) { openSettings(.connection) }
                     }
                 }
 
@@ -220,7 +214,7 @@ struct StatusContent: View {
 
     private func headline(_ assistant: Assistant?) -> some View {
         HStack(alignment: .center, spacing: 14) {
-            Avatar(accent: assistant?.accent ?? .chestnut, size: 52)
+            AssistantPortrait(portrait: store.assistantPanel.current?.portrait, accent: assistant?.accent ?? .chestnut, size: 52)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title(assistant)).font(.display(.title3)).foregroundStyle(Palette.ink)
                 Text(subtitle(assistant)).font(.subheadline).foregroundStyle(Palette.inkSoft)
@@ -231,9 +225,16 @@ struct StatusContent: View {
     }
 
     /// Stop is offered only while there is something to stop.
-    private var canStop: Bool { store.current?.state.isWorking == true || !store.status.jobs.isEmpty }
+    private var canStop: Bool { isWorking || (halted == nil && !store.status.jobs.isEmpty) }
+
+    /// Off, or it didn't start: what it last did is no longer going on.
+    private var halted: (title: String, detail: String)? {
+        store.assistantPanel.current.flatMap { $0.state.halted($0.name) }
+    }
+    private var isWorking: Bool { halted == nil && store.current?.state.isWorking == true }
 
     private func title(_ assistant: Assistant?) -> String {
+        if let halted { return halted.title }
         let name = assistant?.name ?? ""
         switch assistant?.state ?? .idle {
         // (Round 1, R3; round 2, RR3) before the computer said whether it
@@ -247,6 +248,7 @@ struct StatusContent: View {
     }
 
     private func subtitle(_ assistant: Assistant?) -> String {
+        if let halted { return halted.detail }
         if store.isRemote, case .working = assistant?.state ?? .idle {
             // The time is the computer's document's, not the task's start.
             return L("Working on it.")

@@ -10,6 +10,9 @@ struct ChatHistory: View {
     @State private var window: ChatWindow
     @State private var routeTarget: UUID?
     @Environment(\.scenePhase) private var phase
+    /// False while the list of assistants is over the chat, also while it
+    /// slides in and out.
+    @Environment(\.isScrollEnabled) private var uncovered
 
     @State private var geometry: HistoryGeometry?
     private var atBottom: Bool { geometry?.atBottom ?? true }
@@ -20,10 +23,16 @@ struct ChatHistory: View {
     @State private var correctionPending = false
     @State private var layout = HistoryLayout()
     @State private var prepend: Prepend?
-    @State private var legacy = LegacyScroll()
+    @State private var scroll = ChatScroll()
+    /// The day over the chat while it is scrolled.
+    @State private var floating = false
+    @State private var dayFloat = DayFloat()
+    /// For "Today" and "Yesterday": at midnight they are other days.
+    @State private var now = Date()
     #if DEBUG
     @State private var beforeLoad: ReadingPoint?
-    @State private var firstShift: CGFloat?
+    @State private var firstShift: ReadingShift?
+    @State private var laterShift: ReadingShift?
     @State private var maximumDrift: CGFloat = 0
     @State private var loadingPortraitHeight: CGFloat?
     @State private var movingHeaderChanges = 0
@@ -47,10 +56,7 @@ struct ChatHistory: View {
                 if #available(iOS 18.0, *) {
                     PositionedHistory { move in
                         history(current, rows: rows) { delta in
-                            if let geometry {
-                                correctionPending = true
-                                move(geometry.fromTop + delta)
-                            }
+                            if let geometry, !scroll.advance(delta) { move(geometry.fromTop + delta) }
                         }
                         .onScrollPhaseChange { _, phase in
                             stationary = phase == .idle
@@ -70,18 +76,47 @@ struct ChatHistory: View {
                         }
                     }
                 } else {
-                    history(current, rows: rows, advance: legacy.advance)
+                    history(current, rows: rows) { _ = scroll.advance($0) }
                 }
+            }
+            .overlay(alignment: .top) {
+                ZStack {
+                    if let shown = floatingDay {
+                        DayLabel(date: shown.start.date, now: now, floats: true)
+                            .padding(.horizontal, 18)
+                            .offset(y: shown.push)
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.top, DayFloat.inset)
+                .animation(.easeOut(duration: 0.2), value: floating)
+                .allowsHitTesting(false)
+                // The labels between the messages say it already.
+                .accessibilityHidden(true)
             }
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom { jumpButton(proxy) }
             }
+            .task(id: floating) { @MainActor in
+                while floating, !Task.isCancelled {
+                    let left = ContinuousClock.now.duration(to: dayFloat.movedAt.advanced(by: DayFloat.rest))
+                    if left <= .zero { floating = false } else { try? await Task.sleep(for: left) }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in now = Date() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in now = Date() }
             #if DEBUG
             .overlay(alignment: .topLeading) {
                 Color.clear.frame(width: 2, height: 2)
                     .accessibilityElement()
                     .accessibilityIdentifier("chat.scrollProbe")
                     .accessibilityLabel(Text(probe(start: rows.startIndex)))
+            }
+            .overlay {
+                if UserDefaults.standard.bool(forKey: "demoAnimation") {
+                    Circle().frame(width: 20, height: 20).allowsHitTesting(false)
+                        .phaseAnimator([1.0, 0.35]) { dot, level in dot.opacity(level) } animation: { _ in .easeInOut(duration: 0.9) }
+                }
             }
             #endif
             .task(id: nearTop) { @MainActor in
@@ -102,6 +137,7 @@ struct ChatHistory: View {
                 #if DEBUG
                 beforeLoad = nil
                 firstShift = nil
+                laterShift = nil
                 #endif
                 pin()
             }
@@ -114,15 +150,22 @@ struct ChatHistory: View {
             .onChange(of: phase) { _, next in
                 if next == .active, pinned { request = UUID() }
             }
+            .onChange(of: uncovered) { _, uncovered in
+                // A chat chosen in the list was laid out while it slid away.
+                if uncovered, pinned { request = UUID() }
+            }
             .task(id: request) { @MainActor [request] in
                 guard let request else { return }
                 // Coalesce the message, bar and viewport changes, and act
                 // on the laid-out end. A new request cancels the old one.
                 await Task.yield()
-                guard !Task.isCancelled, request == self.request else { return }
+                guard !Task.isCancelled, request == self.request, place == store.composerPlace else { return }
                 self.request = nil
                 if let routeTarget {
                     self.routeTarget = nil
+                    // Not at the end any more: becoming active or a change of
+                    // size before the next measure would go back there.
+                    pinned = false
                     correctionPending = true
                     proxy.scrollTo(routeTarget, anchor: .top)
                 } else if pinned {
@@ -135,22 +178,23 @@ struct ChatHistory: View {
     }
 
     private var nearTop: Bool {
-        guard let geometry, !pinned, !jumping, request == nil, routeTarget == nil else { return false }
+        guard uncovered, let geometry, !pinned, !jumping, request == nil, routeTarget == nil else { return false }
         return !geometry.atBottom && geometry.fromTop <= geometry.container
     }
 
     private func history(_ current: ChatWindow, rows: ArraySlice<ChatMessage>,
                          advance: @escaping (CGFloat) -> Void) -> some View {
-        ScrollView {
+        let days = Dictionary(ChatDays.starts(in: rows).map { ($0.id, $0.date) }, uniquingKeysWith: { first, _ in first })
+        return ScrollView {
             VStack(spacing: 20) {
                 if rows.startIndex > 0 {
                     Button("Show earlier messages") { earlier(current) }
                         .frame(minHeight: 44)
                         .accessibilityIdentifier("chat.earlier")
                 }
-                DayLabel(text: "Today")
                 VStack(alignment: .leading, spacing: 20) {
                     ForEach(rows) { message in
+                        if let date = days[message.id] { dayLabel(date, above: message.id) }
                         MessageRow(message: message)
                             .background {
                                 if message.id == current.first || message.id == prepend?.previousFirst {
@@ -184,8 +228,10 @@ struct ChatHistory: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(height: prepend?.height, alignment: .bottom)
             .background {
-                if #unavailable(iOS 18.0) {
-                    LegacyReader(scroll: legacy) { measured($0, restore: legacy.restore) }
+                if #available(iOS 18.0, *) {
+                    ScrollReader(scroll: scroll)
+                } else {
+                    ScrollReader(scroll: scroll) { measured($0, restore: scroll.restore) }
                 }
             }
         }
@@ -214,9 +260,35 @@ struct ChatHistory: View {
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 self.prepend = nil
+                correctionPending = true
                 advance(delta)
             }
         }
+    }
+
+    /// Above a message, never part of it: the frame that keeps the reader in
+    /// place when a page is loaded is the message's own.
+    private func dayLabel(_ date: Date, above id: UUID) -> some View {
+        DayLabel(date: date, now: now)
+            // The floating one is in its place.
+            .opacity(floatingDay?.start.id == id ? 0 : 1)
+            .background {
+                GeometryReader { label in
+                    let frame = label.frame(in: .named(HistorySpace.stack))
+                    Color.clear.preference(key: HistoryFrames.self, value: HistoryLayout(
+                        days: [id: DayFrame(date: date, y: frame.minY, height: frame.height)]))
+                }
+            }
+    }
+
+    private var floatingDay: DayFloat.Shown? {
+        guard floating, let geometry else { return nil }
+        // While a page is loaded the frames and the offset are not yet of
+        // the same layout: the day stays what it was.
+        if prepend == nil, !layout.measuring, !correctionPending {
+            dayFloat.last = DayFloat.shown(at: geometry.fromTop, labels: layout.days)
+        }
+        return dayFloat.last
     }
 
     private func pin() {
@@ -225,7 +297,7 @@ struct ChatHistory: View {
     }
 
     private func earlier(_ current: ChatWindow) {
-        guard prepend == nil, !layout.measuring, current == window, layout.first == current.first,
+        guard place == store.composerPlace, prepend == nil, !layout.measuring, current == window, layout.first == current.first,
               let height = layout.height, geometry != nil,
               let first = current.first, let y = layout.edgeY[first] else { return }
         var expanded = current
@@ -235,6 +307,7 @@ struct ChatHistory: View {
         beforeLoad = geometry.flatMap { layout.top($0) }
         maximumDrift = 0
         firstShift = nil
+        laterShift = nil
         #endif
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -260,7 +333,8 @@ struct ChatHistory: View {
         guard value.container > 0 else { return }
         let previous = geometry
         let correcting = correctionPending
-        correctionPending = false
+        // SwiftUI reports the new height before the scroll view has it.
+        correctionPending = scroll.pending != nil
         geometry = value
         // A reply and a change of bottom inset can arrive together or
         // separately. Follow the pin from before either layout change.
@@ -293,6 +367,10 @@ struct ChatHistory: View {
             if value.atBottom { pinned = true }
         } else if request == nil, !jumping, routeTarget == nil, prepend == nil {
             pinned = value.atBottom
+            if !correcting, !value.atBottom, abs(previous.y - value.y) > 0.5 {
+                dayFloat.movedAt = .now
+                if !floating { floating = true }
+            }
         }
     }
 
@@ -307,10 +385,13 @@ struct ChatHistory: View {
                     let shift = y - before.y
                     // Count every displayed shift, even during measurement.
                     if abs(shift) > maximumDrift { maximumDrift = abs(shift) }
+                    let time = CACurrentMediaTime() - before.time
                     // Releasing the height constraint moves the row down in
                     // content coordinates even when it stays still on screen.
                     if firstShift == nil, contentY > before.contentY + 0.5 {
-                        firstShift = shift
+                        firstShift = ReadingShift(y: shift, time: time)
+                    } else if let firstShift, laterShift == nil, time > firstShift.time + 0.25 {
+                        laterShift = ReadingShift(y: shift, time: time)
                     }
                 }
                 .frame(width: row.size.width, height: row.size.height)
@@ -322,12 +403,15 @@ struct ChatHistory: View {
         guard let geometry else { return "" }
         var text = geometry.label + layout.label(start: start, top: layout.top(geometry),
                                                  before: beforeLoad, drift: maximumDrift)
-        if let firstShift { text += ";firstShift=\(firstShift)" }
+        if let firstShift { text += ";firstShift=\(firstShift.y);firstShiftTime=\(firstShift.time)" }
+        if let laterShift { text += ";laterShift=\(laterShift.y);laterShiftTime=\(laterShift.time)" }
         if let id = store.demoLink?.portraitRowID, let loadingPortraitHeight, let row = layout.rows[id] {
             text += ";loadingPortraitHeight=\(loadingPortraitHeight);portraitHeight=\(row.height)"
         }
         if store.demoLink?.erasedOtherVault == true { text += ";erasedOtherVault=true" }
+        text += ";direct=\(scroll.isFound)"
         text += ";movingHeaders=\(movingHeaderChanges);headerRestores=\(headerRestores)"
+        text += ";day=" + (floatingDay.map { ChatDays.title(of: $0.start.date, now: now) } ?? "-")
         return text + ";atBottom=\(atBottom)"
     }
     #endif
@@ -384,6 +468,8 @@ private struct HistoryGeometry: Equatable {
     #endif
 }
 
+/// Moves a chat at rest when the header changes. Loads a page only if the
+/// scroll view itself wasn't found (`ChatScroll`).
 @available(iOS 18.0, *)
 private struct PositionedHistory<Content: View>: View {
     @State private var position = ScrollPosition(idType: UUID.self)
@@ -401,6 +487,8 @@ private struct HistoryLayout: Equatable {
     var first: UUID?
     var measuring = false
     var edgeY: [UUID: CGFloat] = [:]
+    /// The day labels, by the message below each.
+    var days: [UUID: DayFrame] = [:]
     #if DEBUG
     var content: CGRect?
     var rows: [UUID: CGRect] = [:]
@@ -430,6 +518,7 @@ private struct HistoryFrames: PreferenceKey {
             #endif
         }
         value.edgeY.merge(next.edgeY) { _, new in new }
+        value.days.merge(next.days) { _, new in new }
         #if DEBUG
         value.rows.merge(next.rows) { _, new in new }
         #endif
@@ -438,9 +527,16 @@ private struct HistoryFrames: PreferenceKey {
 
 #if DEBUG
 private struct ReadingPoint {
+    let time = CACurrentMediaTime()
     let id: UUID
     let y: CGFloat
     let contentY: CGFloat
+}
+
+/// How far the row has moved on screen since the last look before a load.
+private struct ReadingShift {
+    let y: CGFloat
+    let time: CFTimeInterval
 }
 
 private extension HistoryLayout {
@@ -524,53 +620,65 @@ private final class RowMarker: UIView {
 }
 #endif
 
-/// iOS 17 has no ScrollGeometry. Read the enclosing scroll view from a
-/// noninteractive background inside its content. Leave its delegate alone.
-private struct LegacyReader: UIViewRepresentable {
-    let scroll: LegacyScroll
-    let changed: (HistoryGeometry) -> Void
+/// Finds the enclosing scroll view from a noninteractive background inside
+/// its content. Leave its delegate alone. iOS 17 has no ScrollGeometry and
+/// also reads the scroll view through `changed`.
+private struct ScrollReader: UIViewRepresentable {
+    let scroll: ChatScroll
+    var changed: ((HistoryGeometry) -> Void)?
 
-    func makeUIView(context: Context) -> LegacyMarker {
-        let marker = LegacyMarker()
+    func makeUIView(context: Context) -> ScrollMarker {
+        let marker = ScrollMarker()
         marker.isUserInteractionEnabled = false
         marker.scroll = scroll
         return marker
     }
 
-    func updateUIView(_ marker: LegacyMarker, context: Context) {
+    func updateUIView(_ marker: ScrollMarker, context: Context) {
         scroll.changed = changed
     }
 
-    static func dismantleUIView(_ marker: LegacyMarker, coordinator: ()) {
+    static func dismantleUIView(_ marker: ScrollMarker, coordinator: ()) {
         marker.scroll?.attach(nil)
         marker.scroll?.changed = nil
     }
 }
 
-private final class LegacyMarker: UIView {
-    weak var scroll: LegacyScroll?
+private final class ScrollMarker: UIView {
+    weak var scroll: ChatScroll?
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         var parent = superview
         while let view = parent, !(view is UIScrollView) { parent = view.superview }
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "demoNoScrollView") { parent = nil }
+        #endif
         scroll?.attach(window == nil ? nil : parent as? UIScrollView)
     }
 }
 
+/// Keeps the reader in place when a page is loaded. ScrollPosition can't:
+/// if the chat glides on between the request and the new height, SwiftUI
+/// drops the request, and the chat jumps by the whole page.
 @MainActor
-private final class LegacyScroll {
+private final class ChatScroll {
     private weak var view: UIScrollView?
     var changed: ((HistoryGeometry) -> Void)?
     private var observations: [NSKeyValueObservation] = []
-    private var pendingY: CGFloat?
+    /// How far the chat goes on as soon as the scroll view has the new
+    /// height. Not where to: a finger can move it until then.
+    private(set) var pending: CGFloat?
     private var queued = false
+    #if DEBUG
+    var isFound: Bool { view != nil }
+    #endif
 
     func attach(_ view: UIScrollView?) {
         observations.removeAll()
         self.view = view
         guard let view else {
-            pendingY = nil
+            pending = nil
             return
         }
         observations = [
@@ -587,10 +695,11 @@ private final class LegacyScroll {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     // Apply the correction synchronously, as soon as the
-                    // new range exists. Only the SwiftUI report is deferred.
-                    if let y = self.pendingY, let old = change.oldValue, view.contentSize.height > old.height {
-                        self.pendingY = nil
-                        view.contentOffset.y = y - view.adjustedContentInset.top
+                    // new range exists. Setting the offset itself lets a
+                    // glide or a finger go on from there.
+                    if let delta = self.pending, let old = change.oldValue, view.contentSize.height != old.height {
+                        self.pending = nil
+                        if view.contentSize.height > old.height { view.contentOffset.y += delta }
                     }
                     self.report()
                 }
@@ -604,13 +713,15 @@ private final class LegacyScroll {
         view.contentOffset.y = fromTop - view.adjustedContentInset.top
     }
 
-    func advance(_ delta: CGFloat) {
-        guard let view else { return }
-        pendingY = view.contentOffset.y + view.adjustedContentInset.top + delta
+    /// False without a scroll view.
+    func advance(_ delta: CGFloat) -> Bool {
+        guard view != nil else { return false }
+        pending = delta
+        return true
     }
 
     private func report() {
-        guard !queued else { return }
+        guard changed != nil, !queued else { return }
         queued = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

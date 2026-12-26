@@ -409,6 +409,7 @@ final class RetentionTests: XCTestCase {
 
         // The phone is heard again (a new session's hello), half a minute
         // later: the computer says it once more.
+        await phone.host.background()
         await phone.pass(seconds: 31)
         await phone.host.foreground()
         await until("the phone knows it was removed") {

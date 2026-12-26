@@ -1,1 +1,18 @@
 /* (Build 5) The share extension "Add to Briglia": English is the source language (keys are the English text). */
+/* English texts that are their own key. Listed so that both languages have the same keys. */
+"Add to Briglia" = "Add to Briglia";
+"Cancel" = "Cancel";
+"Done" = "Done";
+"Briglia is not connected to a computer yet. Open Briglia and connect it first." = "Briglia is not connected to a computer yet. Open Briglia and connect it first.";
+"Add to which assistant?" = "Add to which assistant?";
+"Adding…" = "Adding…";
+"Added to Briglia — open Briglia to send." = "Added to Briglia — open Briglia to send.";
+"Only 10 files can go in one message: the rest was not added." = "Only 10 files can go in one message: the rest was not added.";
+"A file larger than 50 MB, or one that could not be read, was not added." = "A file larger than 50 MB, or one that could not be read, was not added.";
+"Nothing could be added: a file is larger than 50 MB or could not be read." = "Nothing could be added: a file is larger than 50 MB or could not be read.";
+"There is nothing here that Briglia can add." = "There is nothing here that Briglia can add.";
+"Briglia could not keep what you shared. Try again." = "Briglia could not keep what you shared. Try again.";
+"The shared text was too long: only its beginning was added." = "The shared text was too long: only its beginning was added.";
+
+"Separate connection" = "Separate connection";
+"The chat list is unavailable or has changed. Open Briglia, then share again." = "The chat list is unavailable or has changed. Open Briglia, then share again.";

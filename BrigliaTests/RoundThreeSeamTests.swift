@@ -148,6 +148,7 @@ final class RoundThreeSeamTests: XCTestCase {
         hop.run()
         let known = try XCTUnwrap(front.scope)
         front.compose("begun before")
+        await phone.host.background()
         phone.disk.failNextSaves(1, thenUnreadable: true)
         await phone.host.foreground()
         hop.run()

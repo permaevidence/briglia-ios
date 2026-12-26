@@ -33,7 +33,7 @@ private final class OnInterfaceThread<Value>: @unchecked Sendable {
 ///
 /// The app shows only what was sent through the app and the assistant's
 /// answers to it (owner decision); nothing else ever reaches `PhoneHost`.
-final class LiveLink: AssistantLink {
+final class LiveLink: AssistantEnrollmentEndpoint, ComputerRemovalEndpoint {
     var onChange: (() -> Void)?
 
     private let front: ChatFront
@@ -55,6 +55,7 @@ final class LiveLink: AssistantLink {
     /// that was handed over and is not a pairing yet): `cancelPairing`
     /// revokes them, whether or not the host has got to their codes yet.
     private var attempts: [PairingTicket] = []
+    var scannerConsent: ScannerConsent?
     private static let log = Logger(subsystem: "com.permaevidence.briglia", category: "link")
     /// (Push slice) where `PushCenter` hands the push address of this phone
     /// (nil when the laboratory's made-up token is in use). (Codex round 1,
@@ -62,27 +63,80 @@ final class LiveLink: AssistantLink {
     /// point only asks for it to be attached (`attachPushService`).
     private var pushSink: PushAddressSink?
 
-    /// The directory of the link's files: the phone's one pairing for now
-    /// (several assistants in one app come with stage S6).
-    static func directory() throws -> URL {
-        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let directory = base.appendingPathComponent("Link", isDirectory: true).appendingPathComponent("slot-0", isDirectory: true)
-        try DurableFile.prepareDirectory(directory)
-        return directory
+    let slot: LinkSlot
+    let catalogAvailable: Bool
+
+    /// A standalone host always opens slot zero.
+    convenience init(deviceName: String) {
+        let stores: LinkStores
+        do {
+            stores = try LinkSlotFactory.application().openLegacy()
+            if !stores.catalogAvailable { LiveLink.log.error("the link catalog is unavailable") }
+        } catch {
+            LiveLink.log.error("the link's directory cannot be prepared")
+            stores = .unavailable()
+        }
+        self.init(deviceName: deviceName, stores: stores)
     }
 
-    init(deviceName: String) {
+    /// The router retries a failed open. Use the actual stores from that
+    /// open, without a second attempt that could substitute a dummy host.
+    @MainActor
+    static func openLegacy(deviceName: String) throws -> LiveLink {
+        try LiveLink(deviceName: deviceName, stores: LinkSlotFactory.application().openLegacy())
+    }
+
+    /// A single running host per additional slot. The coordinator keeps
+    /// using the same front when switching chats.
+    @MainActor private static let running = AdditionalLinkCache<LiveLink>()
+    @MainActor private var closing: Bool {
+        slot != .legacy && !Self.running.isOpen(self, in: slot)
+    }
+
+    @MainActor
+    static func openAdditional(_ slot: LinkSlot, deviceName: String) throws -> LiveLink {
+        try running.open(slot) {
+            try LiveLink(deviceName: deviceName, stores: LinkSlotFactory.application().open(slot))
+        }
+    }
+
+    /// Stop without forgetting. A new host may start only after the old
+    /// one has finished its queue and stopped writing.
+    @MainActor
+    func close() async -> Bool {
+        func stop() async -> Bool {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                front.onHost { host in
+                    let result = await host.stopForReopen()
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+        guard slot != .legacy else { return await stop() }
+        let stopped = await Self.running.close(self, in: slot, stop: stop)
+        if !stopped, Self.running.isOpen(self, in: slot) { onChange?() }
+        return stopped
+    }
+
+    private init(deviceName: String, stores opened: LinkStores) {
+        slot = opened.slot
+        catalogAvailable = opened.catalogAvailable
+        var stores = opened
         var configuration = PhoneHost.Configuration()
+        configuration.pushRoutes = .application
+        configuration.assistantDiscovery = true
         configuration.deviceName = deviceName
         // (Fifth slice) files: production (https only, the default hosts, the
         // app's container) unless the laboratory says otherwise below.
-        var fileConfiguration = FileConfiguration.production()
+        var fileConfiguration = FileConfiguration(blossom: .production, hosts: BlossomClient.defaultHosts,
+                                                  vault: opened.vault, ledger: opened.ledger)
         #if DEBUG
         // Test only (the `-labFiles loopback` launch argument, the
         // laboratory): the loopback seam, no file host at all (the
         // laboratory's computer has none either: files go through the relays),
         // and the network guard on.
         if UserDefaults.standard.string(forKey: "labFiles") == "loopback" {
+            stores.loopbackFiles = true
             fileConfiguration = FileConfiguration(blossom: .loopback, hosts: [], vault: fileConfiguration.vault)
             BlobHTTP.networkGuard = true
         }
@@ -103,14 +157,6 @@ final class LiveLink: AssistantLink {
             madeUpToken = true
         }
         #endif
-        // A directory that cannot be prepared is "cannot be read", never
-        // "not paired": the app then shows no pairing as lost and writes
-        // nothing anywhere else.
-        let directory = try? LiveLink.directory()
-        if directory == nil { LiveLink.log.error("the link's directory cannot be prepared") }
-        let unavailable = URL(fileURLWithPath: "/dev/null/briglia-link-unavailable")
-        var chat: any ChatStore = SQLiteChatStore(url: (directory ?? unavailable).appendingPathComponent("chat.sqlite"))
-        var files: any PhoneLinkFiles = directory.map { FileLinkStorage(directory: $0) as any PhoneLinkFiles } ?? UnavailableLinkStorage()
         #if DEBUG
         // Test only (the `-labLogControl …` launch argument, the laboratory's
         // leak canary): one line its log scan must find, so that a scan
@@ -121,26 +167,25 @@ final class LiveLink: AssistantLink {
         // Test only (the `-labFault …` launch argument): see `LabFaultChatStore`
         // and `LabFaultLinkStorage`.
         switch UserDefaults.standard.string(forKey: "labFault") {
-        case "chat"?: chat = LabFaultChatStore(inner: chat, mode: .refuses)
-        case "chat-unknown"?: chat = LabFaultChatStore(inner: chat, mode: .writesAndFails)
-        case "link-unknown"?: files = LabFaultLinkStorage(inner: files)
+        case "chat"?: stores.chat = LabFaultChatStore(inner: stores.chat, mode: .refuses)
+        case "chat-unknown"?: stores.chat = LabFaultChatStore(inner: stores.chat, mode: .writesAndFails)
+        case "link-unknown"?: stores.storage = LabFaultLinkStorage(inner: stores.storage)
         default: break
         }
         #endif
-        let store = chat
-        let storage = files
         front = ChatFront { report in
-            PhoneHost(
-                keys: KeychainPhoneKeyStore(account: "slot-0.device-key"),
-                storage: storage,
-                chat: store,
-                factory: URLSessionRelaySocketFactory(),
-                configuration: configuration, report: report)
+            stores.host(configuration: configuration, factory: URLSessionRelaySocketFactory(), report: report)
         }
         // (Push slice) the one way a real push address reaches the host.
         if !madeUpToken { pushSink = .toHost(of: front) }
         front.onProblem = { text in LiveLink.log.error("\(text, privacy: .public)") }
         front.onChange = { [weak self] in self?.changed() }
+        // A kept voice note stays staged until the chat has it; one that was
+        // not taken is offered again.
+        front.onFilesAnswered = { ids, taken in
+            guard taken else { return NotificationCenter.default.post(name: StagedSignal.arrived, object: nil) }
+            for id in ids { ShareIntake.release(id, root: SharedStaging.root()) }
+        }
         grace.launched(now: Date())
         scheduleGraceRefresh()
         // Everything asked of the host comes after its start.
@@ -155,8 +200,25 @@ final class LiveLink: AssistantLink {
     /// the build has no push service.
     @MainActor
     func attachPushService() {
+        followPushOwner(nil, in: nil)
+    }
+
+    /// The router supplies only ownership. Bind it here to this instance's
+    /// own front, including when paired but offline. A lab link never joins.
+    @MainActor
+    func followPushOwner(_ owner: AssistantLinkRouter.Target?, in hosts: PushHosts?) {
         guard let sink = pushSink else { return }
-        PushCenter.shared.attach(sink)
+        let center = PushCenter.shared
+        if !center.isActive { PushCenter.shared.attach(hosts?.sink ?? sink) }
+        guard let hosts, center.isActive else { return }
+        var current: ChatScope?
+        if let owner, !closing, !front.ended, isPaired, let scope = front.scope,
+           snapshot.device == scope.device, snapshot.assistant == scope.assistant,
+           scope.assistant == owner.assistant, scope.device == owner.pairing,
+           front.chatIdentity == owner.chat, front.deletions(of: owner.assistant) == owner.generation {
+            current = scope
+        }
+        if hosts.update(front, scope: current) { center.refreshHosts() }
     }
 
     #if DEBUG
@@ -197,7 +259,7 @@ final class LiveLink: AssistantLink {
     private var shownNames: [String: String] = [:]
 
     private var snapshot: PhoneHost.Snapshot { front.snapshot }
-    private var isOnline: Bool { snapshot.reconciled && snapshot.relaysUp > 0 }
+    private var isOnline: Bool { snapshot.reconciled && snapshot.relaysUp > 0 && !snapshot.remote.unanswered }
     private var isPaired: Bool { !snapshot.indeterminate && snapshot.phase == .paired && snapshot.assistant != nil }
 
     // MARK: Pairing
@@ -213,6 +275,12 @@ final class LiveLink: AssistantLink {
         // revokes it. (An attempt before it that is still unanswered is
         // replaced by this one at the host, as a request is by another.)
         let ticket = PairingTicket()
+        if let scannerConsent {
+            guard scannerConsent.bind(code, ticket: ticket, cancel: { [weak self] in
+                self?.attempts.removeAll { $0 === ticket }
+                self?.front.cancel(ticket)
+            }) else { completion(.withdrawn); return }
+        }
         attempts.append(ticket)
         front.pair(code: code, ticket: ticket) { refusal in
             // `ChatFront` answers on the interface's thread.
@@ -224,7 +292,7 @@ final class LiveLink: AssistantLink {
             case .relay?: problem = .relay
             case .paired?: problem = .alreadyPaired
             case .withdrawn?: problem = .withdrawn
-            case .unreadable?, .notReady?, .storage?, .key?, .tooLarge?: problem = .storage
+            case .unreadable?, .notReady?, .storage?, .key?, .tooLarge?, .offline?: problem = .storage
             }
             answer.value(problem)
         }
@@ -277,6 +345,11 @@ final class LiveLink: AssistantLink {
             // The user is told: `ChatFront.complaint`, `notice` below.)
             if result != .ended { LiveLink.log.error("forget did not end the pairing") }
         }
+    }
+
+    @MainActor
+    func remove(assistant: String, pairing: String, erase: Bool) async -> Bool {
+        await front.remove(assistant: assistant, device: pairing, erase: erase)
     }
 
     /// Something the user asked for and that was not done, in plain
@@ -408,7 +481,8 @@ final class LiveLink: AssistantLink {
             // (Round 1, R4) the computer's own name for its assistant, when
             // its document says one; the pairing's name otherwise.
             let told = front.remote?.state?.settings?.assistantName.flatMap { $0.isEmpty ? nil : $0 }
-            let name = told ?? displayName?.name ?? (snapshot.assistantName.isEmpty ? "Briglia" : snapshot.assistantName)
+            let offered = PairingScanner.displayName(snapshot.assistantName)
+            let name = told ?? displayName?.name ?? (offered.isEmpty ? "Briglia" : offered)
             let last = front.rows.last { $0.kind == .text }?.text ?? ""
             // Working or not, as the computer's last document said (its time
             // is the document's, not the task's start: `RemoteView.asOf`).
@@ -473,7 +547,8 @@ final class LiveLink: AssistantLink {
             }
             // A text of a pairing that ended is sent again only by a tap,
             // and only while the phone is paired with that assistant.
-            return ChatMessage(id: id, .user, at: date, row.text, delivery: delivery, canRetry: !archived || front.canSendAgain)
+            return ChatMessage(id: id, .user, at: date, row.text, delivery: FileShown.outgoing(delivery, code: row.code),
+                               canRetry: !archived || front.canSendAgain)
         case .incoming:
             switch row.kind {
             case .text:
@@ -522,6 +597,18 @@ final class LiveLink: AssistantLink {
     private func report(for assistantID: String) -> RemoteDesk.Report? {
         guard isPaired, assistantID == snapshot.assistant else { return nil }
         return front.remote
+    }
+
+    @MainActor var enrollmentFront: ChatFront? { closing || front.ended ? nil : front }
+
+    func assistantOperations(for assistantID: String) -> AssistantDesk.Report? {
+        report(for: assistantID)?.operations
+    }
+
+    @MainActor
+    func assistantIntent(_ intent: AssistantDesk.Intent, using access: AssistantDesk.Access) async -> Bool {
+        guard !closing, assistantOperations(for: access.assistant)?.stands(on: access) == true else { return false }
+        return await front.assistantIntent(intent, using: access)
     }
 
     func remote(for assistantID: String) -> RemoteView? {
@@ -691,6 +778,10 @@ final class LiveLink: AssistantLink {
         front.detach(fileID)
     }
 
+    func filesLeaving(for assistantID: String) -> Set<UUID> {
+        isPaired && assistantID == snapshot.assistant ? front.filesLeaving : []
+    }
+
     static func outgoing(_ file: PickedFile) -> OutgoingFile {
         let fileClass: LinkEnvelope.FileClass = switch file.kind {
         case .photo: .photo
@@ -853,6 +944,7 @@ private final class LabFaultChatStore: ChatStore, @unchecked Sendable {
 
     func rows(of assistant: String) -> Stored<[ChatRow]> { inner.rows(of: assistant) }
     var updateRequests: any UpdateRequestStore { inner.updateRequests }
+    var assistantOperations: (any AssistantOperationStore)? { inner.assistantOperations }
     func add(_ row: ChatRow) throws { try inner.add(row) }
     func setState(_ state: ChatRow.State, code: String?, itemID: String, scope: ChatScope) throws {
         try inner.setState(state, code: code, itemID: itemID, scope: scope)

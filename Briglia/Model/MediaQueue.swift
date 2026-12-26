@@ -3,8 +3,8 @@ import Observation
 
 /// (Media slice) photos and videos being prepared for the composer: shown in
 /// the tray with their progress, cancelled with their ×, and given to the
-/// composer only if the chat they were chosen in is still the chat on the
-/// screen when they are ready (`place`). Nothing here is kept: a restart
+/// composer only if their original route still exists when they are
+/// ready (`place`). Nothing here is kept: a restart
 /// forgets the work (`MediaScratch.sweep` removes what it left).
 /// (Build 3) where a video's preparation hands its tray thumbnail: set for
 /// the work of one item (a task-local value), so the work's signature is

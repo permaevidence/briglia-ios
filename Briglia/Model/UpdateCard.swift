@@ -35,6 +35,8 @@ struct UpdateCard: Equatable {
     var refusalOnly = false
     var bannerHeadline: String { refusalOnly ? (bannerNote ?? headline) : headline }
     var pending = false
+    /// The displayed snapshot can outlive a change of selection.
+    var owner: AssistantTarget?
 
     struct Request: Equatable {
         let target: AssistantTarget
@@ -46,11 +48,13 @@ struct UpdateCard: Equatable {
     /// Take the whole question from the displayed value, once. Even a
     /// routine status poll issues a different admission token.
     func request(for target: AssistantTarget?, fromBanner: Bool) -> Request? {
-        guard let target, let command, command.line != nil, !pending else { return nil }
+        guard let target, owner == nil || owner == target, let command, command.line != nil, !pending else { return nil }
         return Request(target: target, command: command, message: confirmation, fromBanner: fromBanner)
     }
 
-    static func from(block: UpdateBlock?, assistantName: String, lastResult: RemoteView.Press? = nil,
+    /// `assistantName`: the assistant an update waits for. Nil: it waits for
+    /// several, or it isn't known which one is working.
+    static func from(block: UpdateBlock?, assistantName: String?, lastResult: RemoteView.Press? = nil,
                      fromBanner: Bool = false, closed: [String] = [], versionNotice: Bool = false,
                      localize t: (String) -> String = L) -> Self? {
         guard let block else { return nil }
@@ -92,7 +96,11 @@ struct UpdateCard: Equatable {
             if state == "pending_check" {
                 card.headline = t("Checking for an update…")
             } else if state == "waiting", active.waitingFor == .free {
-                card.headline = String(format: t("Will finish when %@ is free."), assistantName)
+                card.headline = assistantName.map { String(format: t("The update will finish when %@ is free."), $0) }
+                    ?? t("The update will finish when every assistant is free.")
+            } else if state == "accepted", active.waitingFor == .free {
+                // Downloaded. It waits for the others now, whoever they are.
+                card.headline = t("The update will finish when every assistant is free.")
             } else if active.waitingFor == .host {
                 card.headline = t("Waiting for Briglia for Mac on the computer.")
             } else {
@@ -302,15 +310,24 @@ private struct VersionReading: Codable, Equatable {
 
 /// Only version readings and dismissals survive relaunch.
 struct UpdateActions {
-    private var sent: (target: AssistantTarget, token: String, admission: String, at: Date)?
-    private var bannerPress: UUID?
-    private var acknowledged: UUID?
+    private typealias Submission = (target: AssistantTarget, token: String, admission: String, at: Date)
+    private var submissions: [String: Submission] = [:]
+    private var bannerPresses: [String: (target: AssistantTarget, tag: UUID)] = [:]
+    private var acknowledgements: [String: UUID] = [:]
+
+    mutating func retain(_ targets: [AssistantTarget]) {
+        submissions = submissions.filter { targets.contains($0.value.target) }
+        bannerPresses = bannerPresses.filter { targets.contains($0.value.target) }
+        let places = Set(targets.compactMap(\.place))
+        acknowledgements = acknowledgements.filter { places.contains($0.key) }
+    }
     private var closedByScope: [String: [String]] = [:]
     private var readings: [VersionReading]?
     private static let versionsKey = "briglia.updateVersions"
 
     /// Called on link changes, never as a side effect of drawing either view.
-    mutating func observe(_ remote: RemoteView, scope: String, defaults: UserDefaults = .standard, now: Date = Date()) {
+    mutating func observe(_ remote: RemoteView, scope: String, defaults: UserDefaults = .standard,
+                          now: Date = Date(), owner: AssistantTarget? = nil) {
         guard let block = remote.status?.updates, block.assistant == .default else { return }
         if readings == nil {
             readings = defaults.data(forKey: Self.versionsKey).flatMap {
@@ -329,13 +346,15 @@ struct UpdateActions {
         }
         // Retire a moot refusal permanently, even if a later document
         // happens to offer the same operation again.
-        if let press = remote.updatePress, press.id != acknowledged, case .refused("busy", _, _) = press.outcome,
+        let place = owner?.place ?? scope
+        if let press = remote.updatePress, press.id != acknowledgements[place], case .refused("busy", _, _) = press.outcome,
            case .command(let sent) = press.ask {
             let current = UpdateCard.from(block: block, assistantName: "", closed: closed(in: scope, defaults: defaults),
                                           versionNotice: next.noticeAt != nil)
-            if current?.canRetry(sent) != true { acknowledged = press.id }
+            if current?.canRetry(sent) != true { acknowledgements[place] = press.id }
         }
-        guard next != readings?.last else { return }
+        // With several live chats the last element changes on each pass.
+        guard next != old else { return }
         var recent = readings?.filter { $0.scope != scope } ?? []
         recent.append(next)
         readings = Array(recent.suffix(20))
@@ -356,37 +375,43 @@ struct UpdateActions {
     }
 
     func alreadySent(_ request: UpdateCard.Request) -> Bool {
-        guard let sent else { return false }
+        guard let sent = submissions[request.target.assistant] else { return false }
         return sent.target == request.target && sent.admission == request.command.admissionID
     }
 
     mutating func record(_ request: UpdateCard.Request, tag: UUID) {
         if case .upgradeAll(let token, let admission) = request.command {
-            sent = (request.target, token, admission, Date())
+            submissions[request.target.assistant] = (request.target, token, admission, Date())
         }
-        bannerPress = request.fromBanner ? tag : nil
+        bannerPresses[request.target.assistant] = request.fromBanner ? (request.target, tag) : nil
     }
 
-    mutating func lookAgain(_ remote: RemoteView, scope: String, defaults: UserDefaults = .standard) {
-        acknowledged = remote.updatePress?.id
+    mutating func lookAgain(_ remote: RemoteView, scope: String, defaults: UserDefaults = .standard,
+                            owner: AssistantTarget? = nil) {
+        acknowledgements[owner?.place ?? scope] = remote.updatePress?.id
         if let intent = remote.status?.updates?.settled, intent.superseded {
             close(intent.closeKey, in: scope, defaults: defaults)
         }
     }
 
-    func card(_ remote: RemoteView, target: AssistantTarget, name: String, scope: String, now: Date = Date(),
+    func card(_ remote: RemoteView, target: AssistantTarget, name: String?, scope: String, now: Date = Date(),
               defaults: UserDefaults = .standard) -> UpdateCard? {
         guard var block = remote.status?.updates else { return nil }
         // The CLI applies the seven-day cutoff at origin. Also bound old
         // cached readings if a disconnected phone hasn't heard from it.
         let cutoff = now.addingTimeInterval(-7 * 86400)
         if let read = remote.asOf, read <= cutoff { block.settled = nil }
+        let acknowledged = acknowledgements[target.place ?? scope]
+        let banner = bannerPresses[target.assistant]
+        let bannerPress = banner?.target == target ? banner?.tag : nil
         let press = remote.updatePress.flatMap { $0.id == acknowledged || $0.at <= cutoff ? nil : $0 }
         let notice = readings?.first { $0.scope == scope && $0.version == block.cli.version }?.noticeAt
         guard var card = UpdateCard.from(block: block, assistantName: name, lastResult: press,
                                          fromBanner: press?.id == bannerPress, closed: closed(in: scope, defaults: defaults),
                                          versionNotice: notice.map { $0 > cutoff } ?? false) else { return nil }
-        if let sent, sent.target == target, case .upgradeAll(let token, let admission) = card.command {
+        card.owner = target
+        if let sent = submissions[target.assistant], sent.target == target,
+           case .upgradeAll(let token, let admission) = card.command {
             // The button may already have a new admission from a poll that
             // landed while the alert was open. A different id for the
             // same selection is usable only after a post-tap read.
@@ -409,11 +434,13 @@ extension RemoteView {
 }
 
 extension AppStore {
-    var updateScope: String { chatKey(of: currentID) ?? currentID }
 
     var updateCard: UpdateCard? {
         guard let remote, let target else { return nil }
-        return updateActions.card(remote, target: target, name: current?.name ?? "", scope: updateScope)
+        let computer = assistantPanel.sections.first { $0.rows.contains(where: \.selected) }
+        let several = (computer?.rows.count ?? 0) > 1
+        return updateActions.card(remote, target: target, name: several ? computer?.onlyWorking?.name : current?.name ?? "",
+                                  scope: updateScope, defaults: updateDefaults)
     }
 
     func submit(_ request: UpdateCard.Request) {
@@ -423,7 +450,7 @@ extension AppStore {
     }
 
     func lookAgain() {
-        if let remote { updateActions.lookAgain(remote, scope: updateScope) }
+        if let remote { updateActions.lookAgain(remote, scope: updateScope, defaults: updateDefaults, owner: target) }
         refreshRemote()
     }
 }

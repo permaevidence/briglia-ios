@@ -116,7 +116,19 @@ final class UpdateCardTests: XCTestCase {
             try check(value, "Checking for an update…", .cancel, .progress)
             value.active = intent("waiting")
             value.active?.waitingFor = .free
-            try check(value, "Will finish when %@ is free.", .cancel, .progress)
+            try check(value, "The update will finish when %@ is free.", .cancel, .progress)
+            // Several assistants, and it isn't known which one is working.
+            XCTAssertEqual(UpdateCard.from(block: value, assistantName: nil, localize: t)?.headline,
+                           language == "it" ? "L'aggiornamento si completerà quando tutti gli assistenti avranno finito il lavoro in corso."
+                               : "The update will finish when every assistant is free.")
+            // Downloaded, and waiting for the others: never for the one named here.
+            value.active = intent("accepted")
+            value.active?.waitingFor = .free
+            try check(value, "The update will finish when every assistant is free.", .cancel, .progress)
+            value.canCancel = false
+            try check(value, "The update will finish when every assistant is free.", nil, .progress)
+            value.canCancel = true
+            value.active = intent("waiting")
             value.active?.waitingFor = .host
             try check(value, "Waiting for Briglia for Mac on the computer.", .cancel, .progress)
             for state in ["checking", "accepted", "future", "waiting"] {
@@ -523,7 +535,7 @@ final class UpdateCardTests: XCTestCase {
              "steps":[{"kind":"cli","state":"waiting","outcome":null,"step_gen":1}]}
             """
             let active = try status(json.replacingOccurrences(of: "\"active\":null", with: "\"active\":" + running))
-            XCTAssertEqual(UpdateCard.from(block: active.updates, assistantName: "Bree")?.headline, "Will finish when Bree is free.")
+            XCTAssertEqual(UpdateCard.from(block: active.updates, assistantName: "Bree")?.headline, "The update will finish when Bree is free.")
         }
     }
 

@@ -1,5 +1,6 @@
 import BrigliaLink
 import Foundation
+import os
 
 /// The phone's end of the link, as the app runs it: BrigliaLink's
 /// `PhoneLink` (the protocol's state machine), the relay connections
@@ -86,6 +87,8 @@ import Foundation
 ///   written a few wraps at a time (`RelayHub.turn`).
 actor PhoneHost {
     struct Configuration: Sendable {
+        var slot: LinkSlot = .legacy
+        var assistantDiscovery = false
         var deviceName = "iPhone"
         var app = "briglia-ios"
         var platform = "ios"
@@ -105,7 +108,7 @@ actor PhoneHost {
         /// (Fifth slice) where files come from and go to. The default
         /// reaches no host at all (no endpoint, no host: the CLI's lesson of
         /// 2026-11-23); only the app's live link sets the production one
-        /// (`FileConfiguration.production()`), the tests and the laboratory
+        /// (`LiveLink`), the tests and the laboratory
         /// the loopback seam.
         var files = FileConfiguration(blossom: BlossomClient(endpoint: { _ in nil }), hosts: [], vault: MemoryFileVault())
         /// (Engine-sync slice, the CLI's S11) the push address registered with
@@ -113,6 +116,9 @@ actor PhoneHost {
         /// live link (its real one comes later, `setPushToken`, push slice).
         /// Tests and the laboratory set a made-up one.
         var pushToken: PushToken?
+        /// Where the notification routes of this phone are; none: every
+        /// registration is the general one.
+        var pushRoutes: PushRoutes?
     }
 
     /// Why an operation of the user was not done. Nothing was written.
@@ -126,6 +132,8 @@ actor PhoneHost {
         case storage
         /// (Fifth slice) a file over 50 MB (or empty).
         case tooLarge
+        /// A file has to be uploaded and there is no connection.
+        case offline
         /// Not a pairing code.
         case code
         /// A pairing code that names a relay this build may not dial.
@@ -165,12 +173,17 @@ actor PhoneHost {
         /// The key or the link's file cannot be read: the other fields of
         /// the link are what memory held before, not what is so.
         var indeterminate = false
+        /// The same, after several attempts.
+        var unreadable = false
         /// The chat of this moment; nil when there is none, or when it is
         /// not known (`indeterminate`).
         var scope: ChatScope?
         /// The assistants the phone keeps a chat of after a pairing with
         /// them ended, the most recent first (empty while not known).
         var known: [KnownChat] = []
+        /// (The host of a computer's first assistant) see `noteConnected`.
+        /// Nil: not known now.
+        var connectedAssistants: Set<String>?
         /// A pairing is being made: when its code stops working (seconds).
         var pairingExpires: Int64?
         /// The computer removed this phone while it was still asking to
@@ -334,6 +347,8 @@ actor PhoneHost {
     private var shelfStale = true
     private var shelfChanged = false
     private var known: [KnownChat] = []
+    /// See `noteConnected`, and the pairing they were read for.
+    private var connectedAssistants: (device: LinkPublicKey, ids: Set<String>)?
     /// The assistant the user chose to look at, when it is not the one of
     /// the pairing.
     private var viewing: String?
@@ -387,6 +402,15 @@ actor PhoneHost {
     private var lastSnapshot: Snapshot?
     /// Settings, Status and Stop: the requests of the chat of this moment.
     private var desk = RemoteDesk()
+    private var enrollment: Enrollment?
+    private weak var reservedDevice: Reservation?
+    private var lastOutstanding: Int?
+    /// An unconfirmed change was asked about again on this connection.
+    private var askedAgain = false
+    private var sessionPairing: Int64?
+    private var confirmedChat: AssistantJournal.Owner?
+    private var forgetBinding = UUID()
+    private var unresolvedFarewell: String?
     /// The link was reconciled at the last look (`serviceDesk`): a session
     /// that opens since is a reason to read `state` again.
     private var wasReconciled = false
@@ -451,12 +475,11 @@ actor PhoneHost {
     /// Whether the app is in front (`active`) or behind (`background`), as
     /// the computer should know it; nil until the app said either.
     private var presenceWanted: String?
-    /// What was said of it, and in which session (`sessions` when it was
-    /// said): said again in every new session, the computer keeps it in
-    /// memory only.
-    private var presenceSaid: (state: String, session: Int)?
     private var push = PushRegistration()
+    /// The computer's wipe the registration is from.
+    private var pushWipe: Int64 = 0
     private var pushToken: PushToken?
+    private var routeDiscovery = PushRouteDiscovery()
 
     init(
         keys: any PhoneKeyStore, storage: any PhoneLinkFiles, chat: any ChatStore, factory: any RelaySocketFactory,
@@ -528,6 +551,8 @@ actor PhoneHost {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        reservedDevice?.intent.cancel()
+        closeOperations()
         fetchGeneration += 1
         ticker?.cancel()
         ticker = nil
@@ -540,7 +565,19 @@ actor PhoneHost {
         report(.ended)
     }
 
+    /// Upload and deletion tasks can still write their ledger outside
+    /// the actor. A replacement host must not race those writers.
+    func stopForReopen() -> Bool {
+        guard uploadingItems.isEmpty, deletingUploads.isEmpty else { return false }
+        stop()
+        return true
+    }
+
     private func boot() {
+        reservedDevice?.intent.cancel()
+        reservedDevice = nil
+        closeOperations()
+        desk.operations = AssistantDesk()
         // The link in memory is replaced below: no hub outlives it (when
         // this is a start, or the key is read again after it could not be,
         // there is none; this line is what makes that so in every case).
@@ -587,8 +624,17 @@ actor PhoneHost {
     /// Reads the link's file (again). One that cannot be read pauses the
     /// link; it is read again from `tick`.
     private func load() {
+        confirmedChat = nil
         custody.call = .other
         let owed = machine.start()
+        if let expected = configuration.slot.assistant,
+           (machine.assistant != nil && machine.assistant != expected) || machine.chatsToErase.contains(where: { $0 != expected }) {
+            // Recheck on every recovery, before running even an erase.
+            machine = link(for: key.publicKey)
+            keyRead = false
+            postponeReading()
+            return
+        }
         guard machine.currentPhase != .paused else {
             if readFailures == 0 { report(.problem("the link's file cannot be read")) }
             postponeReading()
@@ -686,6 +732,13 @@ actor PhoneHost {
         defer { publish() }
         guard stillWanted() else { throw Refusal.withdrawn }
         guard let offer = try? PairingOffer(payload: payload.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw Refusal.code }
+        return try pair(offer: offer, reservation: nil)
+    }
+
+    private func pair(offer: PairingOffer, reservation: Reservation?) throws -> String {
+        // A different offer must not rotate this slot's device key, even
+        // while a previous request is still waiting for its answer.
+        if let expected = configuration.slot.assistant, expected != offer.assistant { throw Refusal.code }
         guard admitted(offer.relays) != nil else { throw Refusal.relay }
         guard offer.expiresAt > clock.now().seconds else { throw Refusal.expired }
         guard !indeterminate else {
@@ -698,7 +751,13 @@ actor PhoneHost {
         // earlier pairing: it goes before a new one begins.
         guard sweep() else { throw Refusal.storage }
         // A key is one pairing: a new one, saved before anything leaves.
-        let fresh = LinkSecretKey.generate(entropy: &entropy)
+        if let reservation {
+            guard eligible(reservation), reservation.assistant == offer.assistant else { throw Refusal.withdrawn }
+        } else {
+            reservedDevice?.intent.cancel()
+        }
+        reservedDevice = nil
+        let fresh = reservation?.key ?? LinkSecretKey.generate(entropy: &entropy)
         do {
             try keys.save(fresh)
         } catch {
@@ -714,6 +773,7 @@ actor PhoneHost {
         }
         retire()
         key = fresh
+        confirmedChat = nil
         hasKey = true
         keyRead = true
         custody.device = fresh.publicKey.hex
@@ -729,6 +789,10 @@ actor PhoneHost {
         leftoverNotBefore = nil
         custody.call = .other
         run(machine.start())
+        if let reservation, !reservation.live {
+            upkeep()
+            throw Refusal.withdrawn
+        }
         let effects: [PhoneEffect]
         do {
             effects = try machine.pair(
@@ -750,6 +814,10 @@ actor PhoneHost {
         loadChat()
         settleRows()
         transport()
+        if let reservation, !reservation.live {
+            giveUp(device: fresh.publicKey.hex)
+            throw Refusal.withdrawn
+        }
         run(effects)
         upkeep()
         return fresh.publicKey.hex
@@ -887,6 +955,9 @@ actor PhoneHost {
     /// no host takes and that is too large for the relays is "not sent"
     /// (`too_large_for_relays`).
     ///
+    /// Such a file can't wait as a text does. Without a connection the whole
+    /// batch is refused before anything is stored (`offline`).
+    ///
     /// (Build 5) `trailing`: files sent after the caption and not named by
     /// it (a voice note recorded with files in the composer: the computer
     /// transcribes a voice note into a message of its own whatever it names,
@@ -899,6 +970,10 @@ actor PhoneHost {
     /// rows are all in the chat already, nothing is stored or sent again
     /// and the ids are returned; with some of them only there, the batch is
     /// refused (`storage`: not known what was stored).
+    ///
+    /// `sends` false: what was in the composer when its assistant turned out
+    /// to be deleted. It is stored as "not sent", also a text alone, and
+    /// nothing of it leaves the phone.
     struct BatchIDs: Equatable, Sendable {
         var files: [String]
         var caption: String
@@ -907,8 +982,11 @@ actor PhoneHost {
 
     @discardableResult
     func sendFiles(
-        _ files: [OutgoingFile], caption: String?, scope expected: ChatScope? = nil, trailing: [OutgoingFile] = [], ids: BatchIDs? = nil
-    ) throws -> [String] {
+        _ files: [OutgoingFile], caption: String?, scope expected: ChatScope? = nil, trailing: [OutgoingFile] = [], ids: BatchIDs? = nil,
+        sends: Bool = true
+    ) async throws -> [String] {
+        let uploads = sends && (files + trailing).contains { $0.bytes.count + BlobCipher.tagBytes > BlossomClient.maximumInlineBytes }
+        if uploads { await waitForRelay() }
         guard !stopped else { throw Refusal.notReady }
         defer { publish() }
         guard !indeterminate else {
@@ -916,7 +994,7 @@ actor PhoneHost {
             throw Refusal.unreadable
         }
         guard machine.currentPhase == .paired, hasKey, !machine.mustErase, book.loaded, !rowsUnsettled, let scope, scope == book.scope,
-              expected == nil || expected == scope, !files.isEmpty, files.count + trailing.count <= 11, files.count <= 10 else { throw Refusal.notReady }
+              expected == nil || expected == scope, !files.isEmpty || !sends, files.count + trailing.count <= 11, files.count <= 10 else { throw Refusal.notReady }
         guard (files + trailing).allSatisfy({ $0.bytes.count <= BlossomClient.maximumFileBytes && !$0.bytes.isEmpty }) else { throw Refusal.tooLarge }
         let text = caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let ids {
@@ -927,6 +1005,7 @@ actor PhoneHost {
             if there.count == all.count { return all }
             guard there.isEmpty else { throw Refusal.storage }
         }
+        guard !uploads || relaysUp > 0 else { throw Refusal.offline }
         let captionID: String? = text.isEmpty ? nil : LinkHex.encode(entropy.nextBytes(8))
         var sending: [(itemID: String, file: OutgoingFile, sealed: BlobCipher.Sealed)] = []
         var trailingItems: Set<String> = []
@@ -983,6 +1062,10 @@ actor PhoneHost {
             let itemID = try store(file, localID: ids?.trailing[index] ?? UUID().uuidString, of: nil)
             trailingItems.insert(itemID)
         }
+        guard sends else {
+            for itemID in storedRows { book.note(itemID, .refused, code: ChatRow.unsent) }
+            return localIDs
+        }
         let blossom = configuration.files.blossom
         let hosts = configuration.files.hosts
         let ledger = configuration.files.ledger
@@ -1002,10 +1085,19 @@ actor PhoneHost {
         return localIDs
     }
 
+    /// Right after the app was opened or the network changed, no relay is
+    /// connected for a moment. That isn't "no connection" yet.
+    private func waitForRelay() async {
+        guard relaysUp == 0, !stopped else { return }
+        if !connectionsResting { hub?.wake(now: clock.now()) }
+        let end = ContinuousClock.now + .milliseconds(configuration.files.connectionWaitMilliseconds)
+        while relaysUp == 0, !stopped, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
     /// The uploads are done: each file is handed to the link with its
     /// description, then the caption.
     private func sent(
-        _ sending: [(itemID: String, file: OutgoingFile, sealed: BlobCipher.Sealed)], ways: [FileUpload.Way],
+        _ sending: [(itemID: String, file: OutgoingFile, sealed: BlobCipher.Sealed)], ways uploaded: [FileUpload.Way],
         caption: (id: String, text: String)?, trailing: Set<String> = [], scope sentIn: ChatScope, generation: Int
     ) {
         defer { publish() }
@@ -1022,6 +1114,15 @@ actor PhoneHost {
         // ledger, which is not the chat: the cleanup deletes them.)
         let rowsThere = sending.allSatisfy { book.outgoing($0.itemID) != nil } && (caption.map { book.outgoing($0.id) != nil } ?? true)
         guard rowsThere else { return }
+        // A text never goes without its files: when one of them can't go, all
+        // of them and the text stay here. A voice note goes by itself.
+        let held = caption != nil && zip(sending, uploaded).contains {
+            !trailing.contains($0.itemID) && ($1 == .unreached || $1 == .refused)
+        }
+        let ways: [FileUpload.Way] = zip(sending, uploaded).map {
+            held && !trailing.contains($0.itemID) && $1 != .refused ? .unreached : $1
+        }
+        let retryClock = clock
         // (Build 5) the files that join the caption, the caption, then the
         // trailing ones (a voice note recorded with them).
         func hand(_ item: (itemID: String, file: OutgoingFile, sealed: BlobCipher.Sealed), _ way: FileUpload.Way, joins: Bool) {
@@ -1037,12 +1138,15 @@ actor PhoneHost {
             case .refused:
                 book.note(item.itemID, .refused, code: "too_large_for_relays")
                 return
+            case .unreached:
+                book.note(item.itemID, .refused, code: ChatRow.notUploaded)
+                return
             }
             custody.call = .other
             do {
                 let effects = try machine.compose(
                     body, attachedTo: joins ? caption?.id : nil, now: clock.now(), entropy: &entropy, itemID: item.itemID,
-                    fileName: item.file.name, fileClass: item.file.fileClass)
+                    fileName: item.file.name, fileClass: item.file.fileClass, retryClock: { retryClock.now() })
                 book.note(item.itemID, .queued, code: nil)
                 run(effects)
             } catch {
@@ -1050,10 +1154,13 @@ actor PhoneHost {
             }
         }
         for (item, way) in zip(sending, ways) where !trailing.contains(item.itemID) { hand(item, way, joins: true) }
-        if let caption {
+        if let caption, held {
+            book.note(caption.id, .refused, code: ChatRow.notUploaded)
+        } else if let caption {
             custody.call = .other
             do {
-                let effects = try machine.compose(.chat(caption.text), now: clock.now(), entropy: &entropy, itemID: caption.id)
+                let effects = try machine.compose(
+                    .chat(caption.text), now: clock.now(), entropy: &entropy, itemID: caption.id, retryClock: { retryClock.now() })
                 book.note(caption.id, .queued, code: nil)
                 run(effects)
             } catch {
@@ -1265,6 +1372,7 @@ actor PhoneHost {
     ///   told that it is not known (`Refusal.unreadable`).
     func deleteChat(assistant: String) throws {
         guard !stopped else { throw Refusal.notReady }
+        if assistant == scope?.assistant { forgetBinding = UUID() }
         defer { publish() }
         var settled = true
         do {
@@ -1381,9 +1489,10 @@ actor PhoneHost {
     private func submit(itemID: String, text: String, otherwise: (state: ChatRow.State, code: String?) = (.refused, ChatRow.unsent)) {
         guard let bytes = LinkHex.decode(itemID) else { return }
         var leading = LeadingEntropy(leading: bytes)
+        let retryClock = clock
         custody.call = .other
         do {
-            let effects = try machine.compose(.chat(text), now: clock.now(), entropy: &leading)
+            let effects = try machine.compose(.chat(text), now: clock.now(), entropy: &leading, retryClock: { retryClock.now() })
             let made = effects.compactMap { effect -> String? in
                 if case .transmit(let transmission) = effect { return transmission.rumor.tagValues("mid").first }
                 return nil
@@ -1406,6 +1515,50 @@ actor PhoneHost {
         }
     }
 
+    /// This run's own proof of the live, authenticated chat, for a first
+    /// key. Kept across a loss of connectivity. A new host must corroborate
+    /// the device again: the link document has no device key.
+    private var confirmedBinding: UUID? {
+        guard !stopped, !indeterminate, hasKey, let scope = deskScope,
+              machine.device == key.publicKey, paired == machine.assistant,
+              configuration.slot.assistant == nil || configuration.slot.assistant == machine.assistant,
+              let epoch = machine.pairingGeneration,
+              confirmedChat == AssistantJournal.Owner(scope: scope, pairing: epoch),
+              givingUp == nil, removedRequest == nil, unresolvedFarewell != scope.device,
+              !machine.mustErase, !sweepOwed, !shelfStale, book.loaded, book.scope == scope, !rowsUnsettled,
+              wanted.isEmpty, deletionsOwed == false, purgesOwed == false,
+              scope.wipe == 0 || purgeNoted == scope, desk.scope == scope,
+              desk.operations.report.pending == nil,
+              !desk.operations.report.revoked else { return nil }
+        for record in desk.records {
+            guard case .command(.unpair) = record.ask else { continue }
+            switch record.phase {
+            case .notSent, .refused, .done: break
+            case .waiting, .unsure, .notKnown, .noAnswer: return nil
+            }
+        }
+        return forgetBinding
+    }
+
+    /// Validate with PhoneLink's full decoder, without running effects.
+    /// Unlike ordinary startup, absence cannot prove an unpaired state.
+    private struct SavedDocument: LinkStorage {
+        let files: any PhoneLinkFiles
+
+        func load(_ file: LinkFile) -> LinkStored {
+            guard case .bytes(let bytes) = files.load(file) else { return .unreadable }
+            return .bytes(bytes)
+        }
+
+        func save(_ file: LinkFile, _ bytes: [UInt8]) throws { throw Refusal.notReady }
+    }
+
+    private func savedDocument() -> PhoneLink {
+        var saved = PhoneLink(device: machine.device, storage: SavedDocument(files: files))
+        saved.start()
+        return saved
+    }
+
     /// "Forget this assistant": tells it, ends the pairing. What becomes
     /// of the chat is `Retention.forgetErasesChat`'s to say, here and
     /// nowhere else: it stays on the phone (the pairing's rows are settled
@@ -1420,9 +1573,12 @@ actor PhoneHost {
     /// `device`: the pairing the user meant, by its device key (what a
     /// question on the screen was opened about).
     ///
-    /// Only a pairing's forget can erase (`Configuration.forgetErasesChat`).
+    /// Only a pairing's forget can erase (`Configuration.forgetErasesChat`,
+    /// or `erase`: "Remove this computer" with its chats, where the erase is
+    /// owed from the same save that ends the pairing).
     @discardableResult
-    func forget(expected: String? = nil, scope asked: ChatScope? = nil, device: String? = nil) -> Forgetting {
+    func forget(expected: String? = nil, scope asked: ChatScope? = nil, device: String? = nil,
+                erase asksErase: Bool = false) -> Forgetting {
         guard !stopped else { return .unchanged }
         defer { publish() }
         guard !indeterminate else {
@@ -1440,7 +1596,7 @@ actor PhoneHost {
         // never erases the chat the phone keeps of an earlier pairing
         // with that assistant, whatever the rule says. (The link would
         // record that erase if it were asked to.)
-        let erase = configuration.forgetErasesChat && machine.currentPhase == .paired
+        let erase = (configuration.forgetErasesChat || asksErase) && machine.currentPhase == .paired
         let effects = machine.forget(erase: erase, now: clock.now())
         // What it came to is read from the link's state after the call,
         // not from its phase alone: a request that was left over is
@@ -1453,6 +1609,23 @@ actor PhoneHost {
         return over ? .ended : .unchanged
     }
 
+    /// Whether the chat kept of `assistant` is still as the pairing `device`
+    /// left it: no later pairing has written in it. Nil: not known now.
+    func keepsChat(of assistant: String, from device: String) -> Bool? {
+        guard !stopped, !indeterminate else { return nil }
+        switch chat.known() {
+        case .unreadable: return nil
+        case .absent: return false
+        case .value(let kept):
+            guard kept.contains(where: { LinkText.same($0.assistant, assistant) }) else { return false }
+        }
+        switch chat.rows(of: assistant) {
+        case .unreadable: return nil
+        case .absent: return true
+        case .value(let rows): return rows.last.map { LinkText.same($0.scope.device, device) } ?? true
+        }
+    }
+
     /// The user has seen that the computer removed this phone while it
     /// was asking to be paired.
     func acknowledgeRemoval() {
@@ -1461,24 +1634,30 @@ actor PhoneHost {
         publish()
     }
 
-    /// The app came to the foreground: whatever waited for its time is
-    /// tried now, and a new session is opened.
+    /// The app is active again: whatever waited for its time is tried now,
+    /// and a relay that waits is dialled. A new session is opened only when
+    /// the app was behind or none is open. A question of the system, such as
+    /// Face ID, or a look at Control Center leaves the session as it is, and
+    /// with it whatever is being confirmed on it.
     func foreground() {
         guard !stopped else { return }
+        let away = behindSinceDeparture || !machine.isReconciled
         // (Build 5) the connections are dialled again at once, and the ones
         // that look up are checked within seconds (`RelayHub.wake`).
         connectionsResting = false
         behindSinceDeparture = false
         hub?.wake(now: clock.now())
         presenceWanted = "active"
+        if away { desk.waitAgain(now: clock.now().milliseconds) }
         lastSessionAt = nil
         eraseNotBefore = nil
         leftoverNotBefore = nil
         giveUpNotBefore = nil
+        readFailures = 0
         recover(force: true)
         serviceGiveUp()
         upkeep()
-        if machine.currentPhase == .paired, relaysUp > 0, book.loaded, !rowsUnsettled, !indeterminate { begin() }
+        if away, machine.currentPhase == .paired, relaysUp > 0, book.loaded, !rowsUnsettled, !indeterminate { begin() }
         upkeep()
         publish()
     }
@@ -1551,7 +1730,9 @@ actor PhoneHost {
             phase: machine.currentPhase, reconciled: machine.isReconciled, opening: machine.isOpeningSession,
             mustErase: machine.mustErase, relaysUp: relaysUp, relays: hub?.status ?? [], assistant: machine.assistant?.hex,
             assistantName: machine.assistantName, device: hasKey ? key.publicKey.hex : nil, indeterminate: indeterminate,
+            unreadable: indeterminate && readFailures > 2,
             scope: scope, known: indeterminate ? [] : known,
+            connectedAssistants: connectedSinceScan,
             pairingExpires: !indeterminate && machine.currentPhase == .pairing ? pairingExpires : nil,
             removedWhilePairing: removedRequest, unsettledDeletions: wanted,
             unanswered: machine.unanswered, storedThrough: machine.storedThrough, sessions: sessions,
@@ -1564,7 +1745,7 @@ actor PhoneHost {
             filesUnsaved: indeterminate ? [] : receiving.filter { $0.key.scope == scope && filesUnsaved.contains($0.value.localID) }
                 .map(\.value.localID).sorted(),
             uploadsDeleting: deletingUploads.count, uploadRecordsUnsaved: ledgerWritesOwed.count,
-            relaysAdopted: relaysAdopted, presenceSaid: presenceSaid.flatMap { $0.session == sessions && machine.isReconciled ? $0.state : nil },
+            relaysAdopted: relaysAdopted, presenceSaid: machine.isReconciled ? hub?.presenceSaid : nil,
             push: push.word)
     }
 
@@ -1652,6 +1833,7 @@ actor PhoneHost {
     /// a wipe on the computer) was shown and acknowledged before the
     /// computer's hello could say otherwise.
     private func retire() {
+        closeOperations()
         guard let hub else { return }
         withdrawn += hub.counters.ticketsWithdrawn
         peakInFlight = max(peakInFlight, hub.counters.peakInFlight)
@@ -1707,10 +1889,18 @@ actor PhoneHost {
             case .connectivity(let up):
                 let before = relaysUp
                 relaysUp = up
+                desk.waitAgain(now: clock.now().milliseconds)
                 // Every connection is gone: what arrives after the next
                 // one waits for a new session.
-                if up == 0, before > 0 { machine.linkDown() }
+                if up == 0, before > 0 {
+                    machine.linkDown()
+                    closeOperations()
+                }
             case .published(let transmission):
+                if let question = transmission.unnumberedControl?.requestID {
+                    desk.relayTook(question: question, now: clock.now().milliseconds)
+                    continue
+                }
                 // A relay has a wrap of this part: evidence for "sent".
                 guard let itemID = transmission.rumor.tagValues("mid").first, let number = transmission.rumor.tagValues("seq").first,
                       parts[itemID] != nil else { continue }
@@ -1735,6 +1925,34 @@ actor PhoneHost {
                     // this is, and which numbers a hello calls lost.
                     custody.call = PhoneHost.call(for: opened)
                     let effects = machine.receive(opened, now: now, entropy: &entropy)
+                    // Even a failed save must not let a local keep outrun
+                    // an authenticated removal that the relay will retry.
+                    if farewell { unresolvedFarewell = gate.device.hex }
+                    // A hello can announce a wipe whose save fails. Until
+                    // another authenticated reconciliation, the old chat
+                    // can no longer authorize a local removal.
+                    if case .control(let hello) = opened.envelope.body, hello.type == .hello,
+                       let wipe = hello.number("wipe"), wipe > gate.wipeGeneration {
+                        confirmedChat = nil
+                    }
+                    // Only the hello accepted by PhoneLink for this fresh
+                    // challenge can corroborate the pair_ok epoch.
+                    if !gate.isReconciled, machine.isReconciled {
+                        sessionPairing = nil
+                        if case .control(let hello) = opened.envelope.body, hello.type == .hello {
+                            sessionPairing = hello.number("pairing")
+                            // PhoneLink can open a session itself, without
+                            // incrementing the host's begin() counter.
+                            if let challenge = hello.text("n") {
+                                hub.beginPresenceSession(recipient: opened.signer, challenge: challenge, wipe: machine.wipeGeneration)
+                            }
+                        }
+                        confirmedChat = nil
+                        if let epoch = machine.pairingGeneration, epoch == sessionPairing, let scope {
+                            confirmedChat = AssistantJournal.Owner(scope: scope, pairing: epoch)
+                            forgetBinding = UUID()
+                        }
+                    }
                     // The numbered result can be acknowledged first. When
                     // its outgoing request leaves later (by receipt or by
                     // the session counter), finish the same reconciliation.
@@ -1748,6 +1966,7 @@ actor PhoneHost {
                         }
                     }
                     custody.call = .other
+                    desk.heard(now: now.milliseconds)
                     // The computer removed a phone that was still asking:
                     // the request is over, and the screen that says
                     // "connecting…" is told why. By the link's state, not
@@ -1896,6 +2115,7 @@ actor PhoneHost {
                 // Retry on the next upkeep.
             }
         }
+        readConnected()
         notePurge()
         servicePurges()
         loadChat()
@@ -1906,8 +2126,32 @@ actor PhoneHost {
         serviceDesk()
         servicePresence()
         servicePush()
+        // A save, even during the last service above, can restart the link.
+        if !machine.isReconciled { hub?.endPresenceSession() }
         pace()
         suspend()
+    }
+
+    private var connectedSinceScan: Set<String>? {
+        !indeterminate && hasKey && connectedAssistants?.device == key.publicKey ? connectedAssistants?.ids : nil
+    }
+
+    private func readConnected() {
+        guard !indeterminate, machine.currentPhase == .paired, hasKey, connectedAssistants?.device != key.publicKey,
+              let store = chat.assistantOperations, let ids = try? store.boundAssistants(device: key.publicKey) else { return }
+        connectedAssistants = (key.publicKey, ids)
+    }
+
+    /// Another assistant of this computer is connected. Kept with this
+    /// pairing: when it is not connected any more, somebody ended that, and
+    /// it stays away until the computer is scanned again. Asked again by
+    /// the caller while it is not in the snapshot.
+    func noteConnected(_ assistant: AssistantIdentity, computer: LinkPublicKey, device: String) {
+        guard !stopped, machine.currentPhase == .paired, hasKey, key.publicKey.hex == device,
+              let id = assistant.key?.hex, connectedSinceScan?.contains(id) == false, let store = chat.assistantOperations,
+              (try? store.bindAssistant(assistant, computer: computer, device: key.publicKey)) != nil else { return }
+        connectedAssistants?.ids.insert(id)
+        publish()
     }
 
     /// The key or the link's file cannot be read: whether there is a
@@ -1982,9 +2226,7 @@ actor PhoneHost {
     /// A request of the phone's that carries a secret (a key, the address a
     /// sign-in ended on): unnumbered, of the closed schema's secret classes.
     static func carriesSecret(_ transmission: Transmission) -> Bool {
-        guard transmission.rumor.kind == LinkEnvelope.controlKind, transmission.rumor.tagValues("seq").first == nil,
-              let message = try? ControlMessage(content: transmission.rumor.content) else { return false }
-        switch message.requestClass {
+        switch transmission.unnumberedControl?.requestClass {
         case .secretMutation?, .secretInquiry?: return true
         default: return false
         }
@@ -2385,7 +2627,8 @@ actor PhoneHost {
     /// - a `draft` whose item the file holds: the link took it (`queued`);
     /// - a `draft` the file does not hold: it never was in the file (an
     ///   item leaves the file only after its row says what became of it,
-    ///   `LinkCustody`). It is shown as not sent; a tap sends it;
+    ///   `LinkCustody`). It is shown as not sent; a tap sends it, unless it
+    ///   is a file or the text of a file that didn't leave either;
     /// - a `queued` row the file does not hold: that cannot come from this
     ///   app's own order of writes, so nothing is known about it. It is
     ///   shown as not known, never as received, and never sent again by
@@ -2414,11 +2657,15 @@ actor PhoneHost {
         }
         let waiting = Set(file.items.map(\.itemID))
         rowsUnsettled = false
+        let withoutFile = Set(book.rows.filter {
+            $0.kind == .file && ($0.state == .draft || $0.state == .refused) && !waiting.contains($0.itemID)
+        }.compactMap { FileInfo.decoded($0.text)?.of })
         for row in book.rows where row.direction == .outgoing {
             let held = waiting.contains(row.itemID)
             switch row.state {
             case .draft:
-                book.note(row.itemID, held ? .queued : .refused, code: held ? nil : ChatRow.unsent)
+                let alone = row.kind == .file || withoutFile.contains(row.itemID)
+                book.note(row.itemID, held ? .queued : .refused, code: held ? nil : alone ? ChatRow.notUploaded : ChatRow.unsent)
             case .queued:
                 if !held { book.note(row.itemID, .unknown, code: nil) }
             case .refused where row.code == ChatRow.unsent:
@@ -2575,12 +2822,14 @@ actor PhoneHost {
     private func serviceDesk() {
         guard !indeterminate else { return }
         deskTurn()
+        defer { serviceOperations() }
         // (Round 1, R1) a request whose save was not known: the link's file
         // says, as soon as it can be read.
         if desk.records.contains(where: { $0.phase == .unsure }), let held = LinkFileProbe.waitingItemIDs(in: machine.currentStorage) {
             desk.settleUnsure(waiting: held)
         }
         desk.expireInquiries(now: clock.now().milliseconds)
+        desk.expireTask(now: clock.now().milliseconds)
         let reconciled = machine.isReconciled && deskScope != nil
         if reconciled, !wasReconciled { desk.wantsState = true }
         // (Host picker) the budget's clock resumes (round-1 finding 2).
@@ -2591,6 +2840,8 @@ actor PhoneHost {
         wasReconciled = reconciled
         guard reconciled, !machine.mustErase, hub != nil, relaysUp > 0 else { return }
         let now = clock.now()
+        let inFront = presenceWanted == "active"
+        if inFront { desk.judgeSilence(now: now.milliseconds) }
         // (Host picker) the Hosted by page's loop: what is missing is asked.
         desk.hostTick(now: now.milliseconds)
         if desk.shouldAsk(now: now.milliseconds) {
@@ -2601,6 +2852,14 @@ actor PhoneHost {
                     desk.asking(id, now: now.milliseconds)
                     run(effects)
                 }
+            }
+        } else if desk.shouldAskTask(now: now.milliseconds, inFront: inFront) {
+            let id = LinkHex.encode(entropy.nextBytes(8))
+            custody.call = .other
+            if let message = try? desk.stateGet(id: id, sections: ["status"]),
+               let effects = try? machine.request(message, now: now) {
+                desk.askingTask(id, now: now.milliseconds)
+                run(effects)
             }
         }
         // (Host picker) the listing form: exactly `["hosts"]` and the
@@ -2644,21 +2903,29 @@ actor PhoneHost {
 
     /// Whether the app is in front, said once in every session (the
     /// computer keeps it in memory only, and a new session may be with a
-    /// computer that started again). Only inside a reconciled session with
-    /// a relay up: `PhoneLink.presence` refuses anything else, and a
-    /// presence is never stored or sent again by the link.
+    /// computer that started again). The link is already reconciled when
+    /// its sync is queued. Wait for the matching socket handoff before
+    /// making the ephemeral notice. No relay or assistant reply is needed.
     private func servicePresence() {
         guard let wanted = presenceWanted, !indeterminate, machine.currentPhase == .paired, machine.isReconciled,
-              hub != nil, relaysUp > 0 else { return }
-        if let said = presenceSaid, said.state == wanted, said.session == sessions { return }
+              let hub, relaysUp > 0, hub.presenceSaid != wanted else { return }
+        let now = clock.now()
+        guard hub.preparePresence(wanted, now: now) else { return }
         custody.call = .other
-        guard let effects = try? machine.presence(wanted, now: clock.now()) else {
+        guard let effects = try? machine.presence(wanted, now: now) else {
             counted["presenceRefused", default: 0] += 1
             return
         }
-        presenceSaid = (wanted, sessions)
-        counted["presenceSaid", default: 0] += 1
         run(effects)
+        if hub.presenceSaid == wanted { counted["presenceSaid", default: 0] += 1 }
+    }
+
+    /// (The phone's own route for the assistant of this pairing, for its
+    /// notifications.) Only after this computer said in this session that it
+    /// takes one: an older one refuses a registration that carries it.
+    private var pushRoute: PushRoute? {
+        guard routeDiscovery.supported, let assistant = machine.assistant else { return nil }
+        return configuration.pushRoutes?.route(for: assistant.hex)
     }
 
     /// The push address of this moment, registered once with the pairing of
@@ -2674,6 +2941,10 @@ actor PhoneHost {
             counted["pushExpired", default: 0] += 1
         }
         let pairing = machine.currentPhase == .paired && hasKey ? machine.assistant.map { key.publicKey.hex + "/" + $0.hex } : nil
+        // A wipe on the computer takes away what still waited for its answer:
+        // a registration among it is made again.
+        if pushWipe != machine.wipeGeneration, push.waitingID != nil { push.follow(pairing: nil, token: nil) }
+        pushWipe = machine.wipeGeneration
         push.follow(pairing: pairing, token: pairing == nil ? nil : pushToken)
         let now = clock.now()
         // A registration whose save was not known: the link's file says, as
@@ -2681,16 +2952,28 @@ actor PhoneHost {
         if case .unsure = push.phase, let held = LinkFileProbe.waitingItemIDs(in: machine.currentStorage) {
             push.settleUnsure(waiting: held, now: now.milliseconds)
         }
-        guard push.due(now: now.milliseconds), let token = push.token, deskScope != nil, machine.isReconciled, !machine.mustErase,
+        // Every session asks anew whether the computer takes a route.
+        if !machine.isReconciled { routeDiscovery = PushRouteDiscovery() }
+        guard let token = push.token, deskScope != nil, machine.isReconciled, !machine.mustErase,
               hub != nil, relaysUp > 0 else { return }
+        if configuration.pushRoutes != nil, push.takesRoute, let inquiry = routeDiscovery.next(now: now.milliseconds) {
+            custody.call = .other
+            if let effects = try? machine.request(inquiry, now: now) { run(effects) }
+        }
+        if push.takesRoute, let route = pushRoute { push.upgrade(to: route) }
+        guard push.due(now: now.milliseconds), configuration.pushRoutes == nil || !routeDiscovery.awaited else { return }
         let id = LinkHex.encode(entropy.nextBytes(8))
-        guard let message = try? ControlMessage(.pushRegister, [
+        var fields: [LinkJSON.Member] = [
             .init("id", .string(id)), .init("token", .string(token.token)), .init("capability", .string(token.capability)),
             .init("environment", .string(token.environment)),
-        ]) else {
+        ]
+        let route = pushRoute
+        if let route { fields.append(.init("notification_route", .string(route.hex))) }
+        guard let message = try? ControlMessage(.pushRegister, fields) else {
             push.notSent(now: now.milliseconds)
             return
         }
+        push.submitting(route)
         custody.call = .other
         do {
             let effects = try machine.request(message, now: now)
@@ -2720,6 +3003,7 @@ actor PhoneHost {
 
     private func run(_ effects: [PhoneEffect]) {
         reconcile()
+        if !machine.isReconciled { closeOperations() }
         var queue = effects
         while !queue.isEmpty {
             // The link's file stopped being readable: what the link said
@@ -2741,13 +3025,14 @@ actor PhoneHost {
                    book.outgoing(itemID) != nil {
                     parts[itemID, default: []].insert(number)
                 }
+                if !transmission.rumor.tagValues("seq").isEmpty { desk.sent(now: clock.now().milliseconds) }
                 // (Fourth slice, round 1, R2) a request that carries a secret
                 // leaves only while a session is open and a relay is up: at
                 // its first sending and at every one of BrigliaLink's resends
                 // (the link resends it on its own schedule, `tickItems`,
                 // session or not). One that is not handed over now is sent
                 // again by the link at its next resend, or expires.
-                if PhoneHost.carriesSecret(transmission), !(machine.isReconciled && relaysUp > 0) {
+                if !(machine.isReconciled && relaysUp > 0), PhoneHost.carriesSecret(transmission) {
                     counted["secretHeldBack", default: 0] += 1
                     continue
                 }
@@ -2765,6 +3050,7 @@ actor PhoneHost {
                     report(.problem("an entry could not be stored"))
                     custody.call = .other
                     queue = machine.start()
+                    closeOperations()
                     continue
                 }
                 custody.call = .other
@@ -2792,6 +3078,9 @@ actor PhoneHost {
                 queue += acknowledgement()
                 deskTurn()
                 switch entry.body {
+                case .control(let message) where Self.operationReply(message):
+                    // Already handled before advancing the cumulative position.
+                    break
                 case .control(let message) where message.type == .result && push.took(result: message, now: clock.now().milliseconds):
                     // (Engine-sync slice) the answer to the push registration:
                     // stored as every result is, read by nobody's screen.
@@ -2815,6 +3104,9 @@ actor PhoneHost {
             case .outcome(let itemID, let word, let ok, let code, _) where deskTurn() && desk.records.contains(where: { LinkText.same($0.id, itemID) }):
                 // About a request of the chat of this moment.
                 if desk.took(outcome: itemID, state: word, ok: ok, code: code, now: clock.now().milliseconds) { desk.wantsState = true }
+            case .outcome(let itemID, let word, _, _, _) where itemID.hasPrefix("ao.") &&
+                (LinkText.same(word, "uncertain") || LinkText.same(word, "refused")):
+                takeUncertainty(itemID)
             case .outcome(let itemID, _, _, _, _):
                 // What became of the item is in its row already: the
                 // link's file let it go only after the row was written
@@ -2877,7 +3169,12 @@ actor PhoneHost {
             case .notice(let message):
                 deskTurn()
                 switch message.type {
+                case .state where message.requestID?.hasPrefix("pr.") == true:
+                    routeDiscovery.take(message, now: clock.now().milliseconds)
+                case .state where message.has("grant"):
+                    takeGrant(message)
                 case .state:
+                    if takeDiscovery(message) { break }
                     // (Host picker) the listing first: routed by its id to
                     // the listing slot, never taken as the document.
                     if desk.took(listing: message) {
@@ -2888,9 +3185,12 @@ actor PhoneHost {
                     }
                 case .stateChanged:
                     // The computer's settings changed: read them again.
+                    invalidateOperations()
                     desk.wantsState = true
+                case .status:
+                    // Sent since 0.2.87. "thinking" is work too.
+                    if let word = message.text("state") { desk.took(working: word != "idle", now: clock.now().milliseconds) }
                 default:
-                    // `status` is not sent by the computer at this stage.
                     break
                 }
             case .counted(let counter):
@@ -3132,6 +3432,10 @@ actor PhoneHost {
     }
 
     private func storeEntry(_ entry: ShownEntry, scope: ChatScope) throws {
+        if case .control(let message) = entry.body, Self.operationReply(message) {
+            try takeReceipt(message)
+            return
+        }
         // Keep the marker across redelivery if the cumulative acknowledgement
         // is delayed or fails. A failed lookup follows the usual replay path.
         if case .control(let result) = entry.body, result.type == .result, let id = result.requestID,
@@ -3165,5 +3469,629 @@ actor PhoneHost {
             direction: .incoming, number: entry.number, itemID: entry.messageID,
             role: entry.role?.rawValue ?? LinkEnvelope.Role.assistant.rawValue, kind: kind, text: text,
             sentAt: entry.sentAt.milliseconds, state: .shown, code: nil)
+    }
+}
+
+// MARK: Authenticated assistant operations
+
+extension PhoneHost {
+    private var journalOwner: AssistantJournal.Owner? {
+        guard configuration.assistantDiscovery, !stopped, hasKey, !indeterminate, !machine.mustErase,
+              machine.device == key.publicKey, let pairing = machine.pairingGeneration,
+              let scope = deskScope, book.scope == scope, book.loaded else { return nil }
+        return AssistantJournal.Owner(scope: scope, pairing: pairing)
+    }
+
+    private var operationOwner: AssistantJournal.Owner? {
+        guard machine.isReconciled, hub != nil, relaysUp > 0, let owner = journalOwner,
+              owner.pairing == sessionPairing else { return nil }
+        return owner
+    }
+
+    private func current(_ access: AssistantDesk.Access) -> Bool {
+        operationOwner == access.owner && desk.operations.report.access == access
+    }
+
+    private func closeOperations() {
+        enrollment?.intent.cancel()
+        enrollment = nil
+        lastOutstanding = nil
+        askedAgain = false
+        desk.operations.close()
+    }
+
+    /// Asks again. What is on the screen stays until the answer is there.
+    private func invalidateOperations() {
+        guard let owner = desk.operations.report.access?.owner else { return }
+        guard operationOwner == owner else { return closeOperations() }
+        enrollment?.intent.cancel()
+        enrollment = nil
+        lastOutstanding = nil
+        desk.operations.refresh()
+    }
+
+    private func serviceOperations() {
+        guard configuration.assistantDiscovery else { return }
+        guard let owner = journalOwner, let store = chat.assistantOperations else {
+            closeOperations()
+            return
+        }
+        if desk.operations.journal?.owner != owner {
+            closeOperations()
+            guard let saved = try? store.assistantJournal(owner) else { return }
+            desk.operations.restore(saved)
+        }
+        guard operationOwner == owner else {
+            closeOperations()
+            return
+        }
+        if desk.operations.report.access == nil { desk.operations.refresh() }
+        let now = clock.now()
+        if let attempt = enrollment, attempt.intent.cancelled || now >= attempt.deadline ||
+            (attempt.first != nil && !firstKeyCurrent(attempt)) {
+            attempt.intent.cancel()
+            endEnrollment(attempt.intent)
+        }
+        for kind in AssistantDesk.Read.allCases {
+            guard let request = desk.operations.next(kind, now: now.milliseconds, id: "ad." + UUID().uuidString) else { continue }
+            custody.call = .other
+            if let effects = try? machine.request(request, now: now) { run(effects) }
+        }
+        if let pending = desk.operations.journal?.pending, desk.operations.canRecover(pending),
+           lastOutstanding != machine.unanswered {
+            desk.operations.transportWaiting(Set(machine.unansweredItemIDs))
+            lastOutstanding = machine.unanswered
+        }
+        if !askedAgain, enrollment == nil, let pending = desk.operations.overtaken {
+            askedAgain = true
+            _ = send(pending)
+        }
+    }
+
+    private func takeDiscovery(_ message: ControlMessage) -> Bool {
+        guard message.requestID?.hasPrefix("ad.") == true else { return false }
+        if let owner = operationOwner, desk.operations.report.access?.owner == owner,
+           let assistant = machine.assistant, let store = chat.assistantOperations {
+            _ = desk.operations.take(message, from: assistant, now: clock.now().milliseconds, store: store)
+        }
+        return true
+    }
+
+    /// `asking`: nothing was done. The computer was asked again since, and
+    /// only its answer can say whether the request still fits.
+    enum Admission: Sendable { case admitted, refused, asking }
+
+    /// `admitted` means locally. A transport ack, even "result" or
+    /// "accepted", never substitutes for the matching numbered receipt.
+    func assistantIntent(_ intent: AssistantDesk.Intent, using access: AssistantDesk.Access,
+                         ticket: PairingTicket) -> Admission {
+        guard !ticket.isRevoked, !Task.isCancelled, operationOwner == access.owner,
+              desk.operations.report.stands(on: access) else { return .refused }
+        if desk.operations.report.unanswered(for: intent) {
+            publish()
+            return .asking
+        }
+        return admit(intent, ticket: ticket) ? .admitted : .refused
+    }
+
+    private func admit(_ intent: AssistantDesk.Intent, ticket: PairingTicket) -> Bool {
+        guard let journal = desk.operations.journal, journal.owner == operationOwner else { return false }
+        defer { upkeep(); publish() }
+        let operation: AssistantOperation
+        switch intent {
+        case .refresh:
+            invalidateOperations()
+            return true
+        case .hosts(let query):
+            return desk.operations.lookup(query)
+        case .submit(let proposed):
+            guard enrollment == nil, journal.pending == nil, proposed.action.kind != .enroll,
+                  desk.operations.report.newest != proposed.operationID, desk.operations.permits(proposed) else { return false }
+            operation = proposed
+        case .retry(let id):
+            guard enrollment == nil, let pending = journal.pending, pending.operationID == id,
+                  desk.operations.canRecover(pending),
+                  Set(machine.unansweredItemIDs).isDisjoint(with: journal.attempts) else { return false }
+            operation = pending
+        }
+        return send(operation, ticket: ticket)
+    }
+
+    private func send(_ operation: AssistantOperation, ticket: PairingTicket? = nil) -> Bool {
+        let id = "ao." + UUID().uuidString
+        guard let store = chat.assistantOperations, var journal = desk.operations.journal,
+              let message = try? operation.request(id: id, on: machine), ticket?.isRevoked != true else { return false }
+        // Write ahead of PhoneLink. A crash on either side of enqueue leaves
+        // the exact operation recoverable, even if a hello drops the item.
+        if journal.unsure != nil {
+            journal.unsure = nil
+            journal.attempts = []
+        }
+        journal.pending = operation
+        journal.attempts.append(id)
+        journal.receipt = nil
+        do {
+            try store.saveAssistantJournal(journal)
+        } catch {
+            // A failed commit may have landed. Reread before admitting more.
+            desk.operations = AssistantDesk()
+            return false
+        }
+        desk.operations.restore(journal)
+        lastOutstanding = nil
+        custody.call = .other
+        do {
+            run(try machine.request(message, now: clock.now()))
+        } catch {
+            // No second enqueue. The file decides whether ordinary Link
+            // retransmission still owns delivery or logical retry is possible.
+        }
+        return true
+    }
+
+    private static func operationReply(_ message: ControlMessage) -> Bool {
+        guard message.type == .providerResult || message.type == .result else { return false }
+        return message.has("operation") || message.requestID?.hasPrefix("ao.") == true
+    }
+
+    /// Called only from .show, before stored(through:). Ignore foreign,
+    /// mismatched and duplicate results but still advance their positions.
+    private func takeReceipt(_ message: ControlMessage) throws {
+        guard configuration.assistantDiscovery, message.has("operation"), let id = message.requestID,
+              let assistant = machine.assistant, let epoch = machine.pairingGeneration,
+              epoch == sessionPairing, let scope = deskScope else { return }
+        if let attempt = enrollment, attempt.request.requestID == id {
+            guard current(attempt.access), !attempt.intent.cancelled, attempt.result == nil,
+                  let result = try? AssistantOperationResult(reply: message, for: attempt.request, assistant: assistant, pairing: epoch)
+            else { return }
+            if attempt.first != nil, result.code.ok, !acceptsFirstKey(result, for: attempt) {
+                attempt.intent.cancel()
+                return
+            }
+            if var journal = desk.operations.journal, let revision = result.revision, revision > journal.revision {
+                guard let store = chat.assistantOperations else { throw AssistantJournal.Failure.invalid }
+                journal.advance(to: revision)
+                do { try store.saveAssistantJournal(journal) }
+                catch {
+                    desk.operations = AssistantDesk()
+                    throw error
+                }
+                desk.operations.restore(journal)
+            }
+            enrollment?.result = result
+            desk.operations.enrollment(attempt.first?.target ?? result.target, result: result)
+            if result.code.ok { checkGrant() } else { attempt.intent.cancel() }
+            return
+        }
+        // A hello may deliver buffered entries before the first desk tick.
+        // Load the durable record here too. A failed read or write must take
+        // the existing storeEntry failure path, leaving this position owed.
+        guard let store = chat.assistantOperations else { return }
+        let owner = AssistantJournal.Owner(scope: scope, pairing: epoch)
+        var journal = try store.assistantJournal(owner)
+        guard let sent = journal.pending ?? journal.unsure, journal.attempts.contains(id),
+              let request = try? sent.request(id: id, on: machine),
+              let receipt = try? AssistantOperationResult(reply: message, for: request, assistant: assistant, pairing: epoch)
+        else { return }
+        if receipt.code == .pending { journal.deferred = sent }
+        journal.pending = nil
+        journal.unsure = nil
+        journal.attempts = []
+        journal.receipt = receipt
+        journal.advance(to: receipt.revision)
+        do {
+            try store.saveAssistantJournal(journal)
+        } catch {
+            // A commit that reported failure might have landed. Force a
+            // fresh read before a replay or another discovery can write.
+            desk.operations = AssistantDesk()
+            throw error
+        }
+        deskTurn()
+        desk.operations.restore(journal)
+        invalidateOperations()
+        desk.wantsState = true
+    }
+
+    /// The computer took a request and can't say what became of it, for
+    /// example because it was restarted in between, or it refused it without
+    /// a result. No answer is coming any more, so nothing waits for one: its
+    /// list says what is true now.
+    private func takeUncertainty(_ id: String) {
+        guard configuration.assistantDiscovery, let epoch = machine.pairingGeneration,
+              epoch == sessionPairing, let scope = deskScope, let store = chat.assistantOperations else { return }
+        if let attempt = enrollment, attempt.request.requestID == id {
+            guard attempt.result == nil else { return }
+            attempt.intent.cancel()
+            endEnrollment(attempt.intent)
+        } else {
+            // An earlier attempt says nothing about the newest one.
+            guard var journal = try? store.assistantJournal(.init(scope: scope, pairing: epoch)),
+                  let pending = journal.pending, journal.attempts.last == id else { return }
+            journal.pending = nil
+            journal.unsure = pending
+            do {
+                try store.saveAssistantJournal(journal)
+            } catch {
+                // It may have landed. The next turn reads it again.
+                desk.operations = AssistantDesk()
+                return
+            }
+            deskTurn()
+            desk.operations.restore(journal)
+        }
+        invalidateOperations()
+        desk.wantsState = true
+    }
+}
+
+/// Shared cancellation fence across the two host actors. Only a wake-up
+/// travels through this stream. Both halves of a grant stay on the main link.
+final class EnrollmentIntent: Sendable {
+    private struct State: Sendable {
+        var keyed = false
+        var firstKey = false
+        var draining = false
+        weak var destination: PhoneHost?
+        var cancelled = false
+        var expiry: (@Sendable () -> Bool)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private let drain = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    fileprivate var events: AsyncStream<Void> { signal.stream }
+    fileprivate func ready() { signal.continuation.yield(()) }
+    // Keep an intent used for ordinary keyed enrollment out of this
+    // one-shot exchange, and never let another reader take its wake-up.
+    fileprivate func claim(firstKey: Bool) -> Bool {
+        state.withLock {
+            guard !$0.firstKey, !$0.cancelled, !firstKey || !$0.keyed else { return false }
+            if firstKey { $0.firstKey = true } else { $0.keyed = true }
+            return true
+        }
+    }
+
+    fileprivate func expire(at deadline: LinkTime, clock: any LinkClock) {
+        state.withLock { $0.expiry = { clock.now() >= deadline } }
+    }
+
+    // A withdrawn attempt must not wait for an unrelated job on the extra.
+    // The queued marker holds only a continuation, never the grant or host.
+    @MainActor
+    func waitForDrain(of front: ChatFront) async -> Bool {
+        let admitted = state.withLock {
+            guard $0.firstKey, !$0.draining, !$0.cancelled, $0.expiry != nil else { return false }
+            $0.draining = true
+            return true
+        }
+        guard admitted, !cancelled, !Task.isCancelled else { return false }
+        let continuation = drain.continuation
+        front.onHost { _ in
+            continuation.yield(())
+            continuation.finish()
+        }
+        var iterator = drain.stream.makeAsyncIterator()
+        guard await iterator.next() != nil, !cancelled, !Task.isCancelled else { return false }
+        let host = front.host
+        state.withLock { $0.destination = host }
+        return true
+    }
+
+    fileprivate func drained(_ host: PhoneHost) -> Bool { state.withLock { $0.destination === host } }
+
+    var cancelled: Bool {
+        let current = state.withLock { $0 }
+        return current.cancelled || current.expiry?() == true
+    }
+    func cancel() {
+        state.withLock { $0.cancelled = true }
+        signal.continuation.finish()
+        drain.continuation.finish()
+    }
+}
+
+extension PhoneHost {
+    private final class Reservation: Sendable, CustomReflectable {
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+        let intent: EnrollmentIntent
+        let assistant: LinkPublicKey
+        let key: LinkSecretKey
+
+        init(_ intent: EnrollmentIntent, assistant: LinkPublicKey, key: LinkSecretKey) {
+            self.intent = intent
+            self.assistant = assistant
+            self.key = key
+        }
+
+        var live: Bool { !intent.cancelled && !Task.isCancelled }
+    }
+
+    private struct FirstKey: CustomReflectable {
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+        let target: AssistantIdentity
+        let directory: ComputerDirectory
+        let session: UUID
+        let device: LinkPublicKey
+        var resolving = false
+    }
+
+    private struct Enrollment: CustomReflectable {
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+        let intent: EnrollmentIntent
+        let access: AssistantDesk.Access
+        let request: ControlMessage
+        let deadline: LinkTime
+        var first: FirstKey?
+        var result: AssistantOperationResult?
+        var grant: ControlMessage?
+    }
+
+    private func reserve(_ assistant: LinkPublicKey, intent: EnrollmentIntent) -> Reservation? {
+        guard configuration.slot == .additional(assistant), !stopped, !indeterminate, !machine.mustErase,
+              machine.currentPhase == .unpaired, givingUp == nil, !intent.cancelled, !Task.isCancelled,
+              reservedDevice?.intent.cancelled != false else { return nil }
+        let reservation = Reservation(intent, assistant: assistant, key: LinkSecretKey.generate(entropy: &entropy))
+        reservedDevice = reservation
+        return reservation
+    }
+
+    private func eligible(_ reservation: Reservation) -> Bool {
+        reservedDevice === reservation && reservation.live &&
+            configuration.slot == .additional(reservation.assistant) && !stopped && !indeterminate &&
+            !machine.mustErase && machine.currentPhase == .unpaired && givingUp == nil
+    }
+
+    private func redeem(_ offer: PairingOffer, with reservation: Reservation, target: AssistantIdentity,
+                        computer: LinkPublicKey) -> Bool {
+        guard eligible(reservation), offer.assistant == reservation.assistant, target.key == offer.assistant,
+              let store = chat.assistantOperations else { return false }
+        do { try store.bindAssistant(target, computer: computer, device: reservation.key.publicKey) }
+        catch { return false }
+        defer { publish() }
+        guard let device = try? pair(offer: offer, reservation: reservation) else { return false }
+        guard reservation.live else {
+            giveUp(device: device)
+            return false
+        }
+        return true
+    }
+
+    private func takeGrant(_ message: ControlMessage) {
+        guard let attempt = enrollment, current(attempt.access), !attempt.intent.cancelled,
+              attempt.request.requestID == message.requestID, clock.now() < attempt.deadline,
+              let assistant = machine.assistant, let epoch = machine.pairingGeneration,
+              let json = message.value("grant")?.member("result"),
+              let claimed = try? AssistantOperationResult(json: json),
+              let offer = try? AssistantEnrollment.offer(in: message, for: attempt.request, result: claimed,
+                                                         main: assistant, pairing: epoch, now: clock.now()) else { return }
+        // An early grant is only a candidate, never proof of settlement.
+        if attempt.first != nil {
+            guard attempt.first?.resolving == false, attempt.grant == nil else { return }
+            guard acceptsFirstKey(claimed, for: attempt) else { attempt.intent.cancel(); return }
+            attempt.intent.expire(at: min(attempt.deadline, LinkTime(seconds: offer.expiresAt)), clock: clock)
+        }
+        if let result = attempt.result, result != claimed {
+            if attempt.first != nil { attempt.intent.cancel() }
+            return
+        }
+        enrollment?.grant = message
+        checkGrant()
+    }
+
+    private func matchedOffer(_ attempt: Enrollment) -> PairingOffer? {
+        guard enrollment?.intent === attempt.intent, current(attempt.access), !attempt.intent.cancelled,
+              let result = attempt.result, let grant = attempt.grant,
+              let main = machine.assistant, let epoch = machine.pairingGeneration, clock.now() < attempt.deadline,
+              let operation = try? AssistantOperation(request: attempt.request, assistant: main, pairing: epoch),
+              desk.operations.permits(operation) else { return nil }
+        return try? AssistantEnrollment.offer(in: grant, for: attempt.request, result: result,
+                                             main: main, pairing: epoch, now: clock.now())
+    }
+
+    private func checkGrant() {
+        guard let attempt = enrollment, attempt.result != nil, attempt.grant != nil else { return }
+        guard matchedOffer(attempt) != nil else {
+            if attempt.first != nil { attempt.intent.cancel() }
+            return
+        }
+        attempt.intent.ready()
+    }
+
+    private func endEnrollment(_ intent: EnrollmentIntent) {
+        guard let attempt = enrollment, attempt.intent === intent else { return }
+        enrollment = nil
+        let basis = attempt.first?.directory.revision ?? desk.operations.report.directory?.revision ?? 0
+        if let revision = attempt.result?.revision, revision > basis {
+            invalidateOperations()
+        }
+        desk.operations.enrollment(nil, result: attempt.result)
+    }
+
+    private func firstKeyCurrent(_ attempt: Enrollment) -> Bool {
+        guard let first = attempt.first, current(attempt.access), confirmedBinding == first.session,
+              desk.operations.report.directory == first.directory,
+              desk.operations.journal?.revision == first.directory.revision else { return false }
+        return true
+    }
+
+    // The wire codec also permits newer enrollment revisions. A first
+    // binding needs the exact reading and a key unused throughout that roster.
+    private func acceptsFirstKey(_ result: AssistantOperationResult, for attempt: Enrollment) -> Bool {
+        guard let first = attempt.first, firstKeyCurrent(attempt),
+              result.code == .applied, result.computer == first.directory.computer,
+              result.revision == first.directory.revision, result.target.id == first.target.id,
+              result.target.generation == first.target.generation, let resolved = result.target.key,
+              !first.directory.entries.contains(where: { $0.identity.key == resolved }),
+              !known.contains(where: { $0.assistant == resolved.hex }),
+              (try? LinkAssociation(computer: result.computer, mainPhone: machine.device,
+                                    mainPairing: attempt.access.owner.pairing, target: result.target,
+                                    device: first.device)) != nil else { return false }
+        return true
+    }
+
+    private func unchangedMain(_ access: AssistantDesk.Access) -> Bool {
+        guard let journal = desk.operations.journal, journal.owner == access.owner,
+              let store = chat.assistantOperations, (try? store.assistantJournal(access.owner)) == journal,
+              case .value(let stored) = keys.load(), stored.publicKey == machine.device else { return false }
+        let saved = savedDocument()
+        return saved.currentPhase == .paired && saved.assistant == machine.assistant &&
+            saved.pairingGeneration == access.owner.pairing && saved.wipeGeneration == access.owner.scope.wipe &&
+            !saved.mustErase && saved.storedThrough == machine.storedThrough
+    }
+
+    private func firstKeyProof(_ intent: EnrollmentIntent) -> (result: AssistantOperationResult, offer: PairingOffer)? {
+        guard !Task.isCancelled, let attempt = enrollment, attempt.intent === intent,
+              let result = attempt.result, acceptsFirstKey(result, for: attempt),
+              unchangedMain(attempt.access), let offer = matchedOffer(attempt) else { return nil }
+        return (result, offer)
+    }
+
+    // Recheck the matched exchange on the main host before waiting on a
+    // destination. The offer stays here and is checked again after the wait.
+    func permitsFirstKeyDrain(_ result: AssistantOperationResult, intent: EnrollmentIntent) -> Bool {
+        enrollment?.first?.resolving == true && firstKeyProof(intent)?.result == result
+    }
+
+    private func finishEnrollment(_ intent: EnrollmentIntent, handedOff: Bool) {
+        if !handedOff { intent.cancel() }
+        if enrollment?.intent === intent {
+            endEnrollment(intent)
+            publish()
+        }
+    }
+
+    /// The router owns exclusion and withdrawal. On the extra actor require
+    /// an already prepared, unused slot, including its empty link document.
+    /// No suspension between checking vacancy, binding and ordinary pairing.
+    private func redeemFirstKey(_ offer: PairingOffer, with reservation: Reservation,
+                                result: AssistantOperationResult) -> Bool {
+        guard reservation.intent.drained(self), configuration.slot == .additional(offer.assistant), configuration.assistantDiscovery,
+              !stopped, !indeterminate, !hasKey, machine.currentPhase == .unpaired,
+              machine.assistant == nil, !machine.mustErase, !sweepOwed, givingUp == nil,
+              removedRequest == nil, unresolvedFarewell == nil, reservedDevice?.intent.cancelled != false,
+              wanted.isEmpty, deletionsOwed == false, purgesOwed == false, !shelfStale,
+              admitted(offer.relays) != nil, reservation.live,
+              case .absent = keys.load(), case .value(let kept) = chat.known(), kept.isEmpty,
+              case .value(let rows) = chat.rows(of: offer.assistant.hex), rows.isEmpty,
+              case .value(let owed) = chat.owed(), owed.isEmpty,
+              case .value(let purges) = chat.purges(), purges.isEmpty else { return false }
+        let saved = savedDocument()
+        guard saved.currentPhase == .unpaired, saved.assistant == nil, !saved.mustErase,
+              saved.unanswered == 0, offer.expiresAt > clock.now().seconds else { return false }
+        reservedDevice = reservation
+        return redeem(offer, with: reservation, target: result.target, computer: result.computer)
+    }
+
+    /// Keep the one fresh device in this call until both authenticated
+    /// channels agree. Only the public receipt crosses to the resolver.
+    /// The returned device identifies a pending request for giveUp only.
+    func enrollFirstKey(_ target: AssistantIdentity, using access: AssistantDesk.Access, intent: EnrollmentIntent,
+                        resolve: @MainActor @Sendable (AssistantOperationResult) async -> PhoneHost?) async -> String? {
+        guard intent.claim(firstKey: true) else { return nil }
+        return await withTaskCancellationHandler {
+            var handedOff = false
+            defer { finishEnrollment(intent, handedOff: handedOff) }
+            let report = desk.operations.report
+            guard !Task.isCancelled, !intent.cancelled, current(access), let session = confirmedBinding,
+                  enrollment == nil, let directory = report.directory,
+                  report.enrollmentResult?.code != .stale, report.enrollmentResult?.code != .conflict,
+                  directory.entries.first?.state == .working || directory.entries.first?.state == .free,
+                  directory.computer == machine.assistant, !target.isMain, target.key == nil,
+                  directory.entries.contains(where: { $0.identity == target && ($0.state == .working || $0.state == .free) }),
+                  desk.operations.journal?.revision == directory.revision, unchangedMain(access) else { return nil }
+            let device = LinkSecretKey.generate(entropy: &entropy)
+            let first = FirstKey(target: target, directory: directory, session: session, device: device.publicKey)
+            guard device.publicKey != machine.device,
+                  !directory.entries.contains(where: { $0.identity.key == device.publicKey }),
+                  sendEnrollment(target, device: device.publicKey, directory: directory,
+                                 access: access, intent: intent, first: first) else { return nil }
+            var events = intent.events.makeAsyncIterator()
+            guard await events.next() != nil, let result = firstKeyProof(intent)?.result else { return nil }
+            enrollment?.first?.resolving = true
+            guard let extra = await resolve(result), extra !== self,
+                  let proof = firstKeyProof(intent), proof.result == result else { return nil }
+            enrollment?.grant = nil
+            let reservation = Reservation(intent, assistant: proof.offer.assistant, key: device)
+            guard await extra.redeemFirstKey(proof.offer, with: reservation, result: result) else { return nil }
+            guard let live = enrollment, live.intent === intent, firstKeyCurrent(live), unchangedMain(access),
+                  let store = chat.assistantOperations, reservation.live else {
+                await extra.giveUp(device: device.publicKey.hex)
+                return nil
+            }
+            do {
+                try desk.operations.pinFirstKey(result, store: store)
+            } catch {
+                // A failed journal write may have landed. Retire this
+                // reading and require a durable reread before any retry.
+                closeOperations()
+                desk.operations = AssistantDesk()
+                publish()
+                await extra.giveUp(device: device.publicKey.hex)
+                return nil
+            }
+            guard reservation.live else {
+                await extra.giveUp(device: device.publicKey.hex)
+                return nil
+            }
+            handedOff = true
+            return device.publicKey.hex
+        } onCancel: { intent.cancel() }
+    }
+
+    private func sendEnrollment(_ target: AssistantIdentity, device: LinkPublicKey, directory: ComputerDirectory,
+                                access: AssistantDesk.Access, intent: EnrollmentIntent, first: FirstKey? = nil) -> Bool {
+        guard !intent.cancelled, !Task.isCancelled, current(access), enrollment == nil,
+              desk.operations.journal?.pending == nil,
+              target.key.map({ connectedSinceScan?.contains($0.hex) == false }) ?? true,
+              let operation = try? AssistantOperation(operationID: UUID().uuidString, computer: directory.computer,
+                                                     target: target, revision: directory.revision,
+                                                     action: .enroll(device: device)),
+              desk.operations.permits(operation),
+              let request = try? operation.request(id: "ao." + UUID().uuidString, on: machine) else { return false }
+        let now = clock.now()
+        enrollment = Enrollment(intent: intent, access: access, request: request, deadline: now.adding(seconds: 60), first: first)
+        desk.operations.enrollment(target)
+        custody.call = .other
+        do {
+            run(try machine.request(request, now: now))
+        } catch {
+            upkeep()
+            return false
+        }
+        upkeep()
+        publish()
+        return true
+    }
+
+    /// Returns true only for handoff to the normal pairing flow. The extra
+    /// becomes a connected link through its own pair_ok and session.
+    func enrollAssistant(_ target: AssistantIdentity, using access: AssistantDesk.Access,
+                         into extra: PhoneHost, intent: EnrollmentIntent) async -> Bool {
+        guard intent.claim(firstKey: false) else { return false }
+        return await withTaskCancellationHandler {
+            var handedOff = false
+            defer { finishEnrollment(intent, handedOff: handedOff) }
+            guard !intent.cancelled, !Task.isCancelled, current(access), !target.isMain, let key = target.key,
+                  enrollment == nil, desk.operations.journal?.pending == nil,
+                  let directory = desk.operations.report.directory,
+                  directory.entries.contains(where: { $0.identity == target }),
+                  let reservation = await extra.reserve(key, intent: intent) else { return false }
+            guard sendEnrollment(target, device: reservation.key.publicKey, directory: directory,
+                                 access: access, intent: intent) else { return false }
+            var events = intent.events.makeAsyncIterator()
+            guard await events.next() != nil, !intent.cancelled, !Task.isCancelled, current(access),
+                  let attempt = enrollment, attempt.intent === intent, let offer = matchedOffer(attempt) else { return false }
+            enrollment?.grant = nil
+            let handed = await extra.redeem(offer, with: reservation, target: target, computer: directory.computer)
+            guard !intent.cancelled, !Task.isCancelled, current(access), enrollment?.intent === intent else {
+                if handed { await extra.giveUp(device: reservation.key.publicKey.hex) }
+                return false
+            }
+            handedOff = handed
+            return handed
+        } onCancel: {
+            intent.cancel()
+        }
     }
 }

@@ -365,8 +365,8 @@ final class BuildFiveModelTests: MediaTestCase {
     }
 
     @MainActor
-    private func liveStore(chat: String = "chat-1") -> (AppStore, MockLink) {
-        let link = MockLink(scenario: .idle)
+    private func liveStore(chat: String = "chat-1", scenario: MockLink.Scenario = .idle) -> (AppStore, MockLink) {
+        let link = MockLink(scenario: scenario)
         let store = AppStore(link: link, isLive: true)
         // The sample data's two assistants, both connected: both are targets.
         for assistant in store.assistants { link.chatIDsForTesting[assistant.id] = assistant.id == store.currentID ? chat : "chat-other" }
@@ -507,6 +507,124 @@ final class BuildFiveModelTests: MediaTestCase {
         XCTAssertEqual(ShareIntake.takeIn(store: store, root: root).texts, 1)
         XCTAssertEqual(ShareIntake.takeIn(store: store, root: root).texts, 0, "taken twice")
         XCTAssertEqual(store.composerText, "once")
+    }
+
+    // MARK: A recording whose chat was left
+
+    @MainActor
+    private func recordAndLeave(_ store: AppStore) throws -> (note: PickedFile, first: Assistant, other: Assistant) {
+        let note = PickedFile(data: Data([7, 8]), name: VoicePolicy.fileName, mime: VoicePolicy.mimeType, kind: .voice)
+        let first = try XCTUnwrap(store.current)
+        let other = try XCTUnwrap(store.assistants.first { $0.id != first.id })
+        let origin = store.beginRecording()
+        store.isRecording = true
+        XCTAssertTrue(store.selectChat(store.captureChat(other.id)))
+        store.keepRecording(note, origin: origin)
+        return (note, first, other)
+    }
+
+    /// It waits in its own chat, once, also after a restart, and goes only
+    /// when it is sent there.
+    @MainActor
+    func testARecordingWhoseChatWasLeftWaitsThereAndOutlivesARestart() throws {
+        SharedStaging.rootOverride = root
+        defer { SharedStaging.rootOverride = nil }
+        let (store, link) = liveStore()
+        let sent = link.messages(for: store.currentID).count
+        let (note, first, other) = try recordAndLeave(store)
+        XCTAssertNil(store.voiceOrigin)
+        XCTAssertNil(store.notice, "the recording was given up")
+        XCTAssertEqual(store.composer, ComposerState(), "the other chat got the recording")
+        XCTAssertFalse(link.composer(for: first.id).recording)
+        XCTAssertEqual(link.composer(for: first.id).files.map(\.id), [note.id])
+        XCTAssertTrue(store.selectChat(store.captureChat(first.id)))
+        ShareIntake.takeIn(store: store, root: root)
+        XCTAssertEqual(store.composerFiles.map(\.id), [note.id], "shown twice")
+        XCTAssertEqual(link.messages(for: first.id).count, sent, "sent without the user")
+
+        // A restart, twice: it is not used up by being shown.
+        for _ in 0..<2 {
+            let (again, link) = liveStore()
+            XCTAssertTrue(again.selectChat(again.captureChat(other.id)))
+            ShareIntake.takeIn(store: again, root: root)
+            XCTAssertTrue(again.composerFiles.isEmpty, "offered in the other chat")
+            XCTAssertTrue(again.selectChat(again.captureChat(first.id)))
+            ShareIntake.takeIn(store: again, root: root)
+            XCTAssertEqual(again.composerFiles.map(\.id), [note.id])
+            XCTAssertEqual(again.composerFiles.map(\.kind), [.voice])
+            XCTAssertEqual(link.messages(for: first.id).count, sent)
+        }
+        let (last, _) = liveStore()
+        ShareIntake.takeIn(store: last, root: root)
+        last.sendComposed()
+        ShareIntake.takeIn(store: last, root: root)
+        XCTAssertTrue(last.composerFiles.isEmpty, "offered again after it was sent")
+        XCTAssertTrue(SharedStaging.entries(root: root).isEmpty)
+    }
+
+    /// Sent, and the chat does not have it yet: it is not offered meanwhile,
+    /// and it is again if it was not taken or the app ended first.
+    @MainActor
+    func testAKeptRecordingIsNotLostBetweenSendAndTheChat() throws {
+        SharedStaging.rootOverride = root
+        defer { SharedStaging.rootOverride = nil }
+        let (store, link) = liveStore()
+        let (note, first, _) = try recordAndLeave(store)
+        XCTAssertTrue(store.selectChat(store.captureChat(first.id)))
+        link.holdsFilesForTesting = true
+        store.sendComposed()
+        ShareIntake.takeIn(store: store, root: root)
+        XCTAssertTrue(store.composerFiles.isEmpty, "offered while it is being sent")
+        let (again, _) = liveStore()
+        ShareIntake.takeIn(store: again, root: root)
+        XCTAssertEqual(again.composerFiles.map(\.id), [note.id], "lost with the app")
+        link.leavingForTesting = []
+        store.composerText = "typed meanwhile"
+        ShareIntake.takeIn(store: store, root: root)
+        XCTAssertEqual(store.composerFiles.map(\.id), [note.id], "not given back")
+        XCTAssertEqual(store.composerText, "typed meanwhile")
+    }
+
+    /// Without a connection a voice note can come back to the composer: it is
+    /// also kept for a restart. With one nothing is stored.
+    @MainActor
+    func testAVoiceNoteSentWithoutAConnectionOutlivesARestart() throws {
+        SharedStaging.rootOverride = root
+        defer { SharedStaging.rootOverride = nil }
+        let note = PickedFile(data: Data([7, 8]), name: VoicePolicy.fileName, mime: VoicePolicy.mimeType, kind: .voice)
+        let (online, _) = liveStore()
+        online.keepWhileOffline(note, origin: online.beginRecording())
+        XCTAssertTrue(SharedStaging.entries(root: root).isEmpty)
+
+        let (store, _) = liveStore(scenario: .offline)
+        let chat = store.currentID
+        let origin = store.beginRecording()
+        store.keepWhileOffline(note, origin: origin)
+        XCTAssertTrue(store.finishRecording(note, origin: origin))
+        let (again, _) = liveStore()
+        XCTAssertEqual(again.currentID, chat)
+        ShareIntake.takeIn(store: again, root: root)
+        XCTAssertEqual(again.composerFiles.map(\.id), [note.id], "lost with the app")
+        XCTAssertEqual(again.composerFiles.map(\.kind), [.voice])
+    }
+
+    /// Taken out of the composer, or its chat erased: it is gone.
+    @MainActor
+    func testAKeptRecordingGoesWhenRemovedAndWithItsChat() throws {
+        SharedStaging.rootOverride = root
+        defer { SharedStaging.rootOverride = nil }
+        let (store, _) = liveStore()
+        let (note, first, _) = try recordAndLeave(store)
+        XCTAssertTrue(store.selectChat(store.captureChat(first.id)))
+        store.detach(note.id)
+        XCTAssertTrue(SharedStaging.entries(root: root).isEmpty, "a removed voice note was kept")
+
+        _ = try recordAndLeave(store)
+        XCTAssertEqual(SharedStaging.entries(root: root).count, 1)
+        let (wiped, _) = liveStore(chat: "chat-after-wipe")
+        ShareIntake.takeIn(store: wiped, root: root)
+        XCTAssertTrue(wiped.composerFiles.isEmpty, "a voice note of an erased chat reached the next one")
+        XCTAssertTrue(SharedStaging.entries(root: root).isEmpty)
     }
 
     /// B5-S14 (Codex round 1). Text longer than an entry keeps is shortened,

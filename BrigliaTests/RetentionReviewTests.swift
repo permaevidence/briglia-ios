@@ -449,6 +449,69 @@ final class RetentionReviewTests: XCTestCase {
         XCTAssertNil(front.scope)
     }
 
+    /// "Remove this computer", for one of its assistants. A chat that
+    /// cannot be written now is kept and its pairing stands. The same
+    /// request can be made again until it is done, and after that too (the
+    /// app was closed before it noted that it was): never for a pairing
+    /// other than the one it was made about.
+    @MainActor
+    func testRemovingAnAssistantCanBeAskedAgainUntilItIsDone() async throws {
+        final class Answer { var value: Bool? }
+        let hop = ManualHop()
+        let front = phone.front(hop)
+        try await pair()
+        try world.act { _, assistant, now in try assistant.post("the chat", now: now) }
+        await until("shown") { await self.incoming(self.phone.rows).count == 1 }
+        hop.run()
+        let bree = self.bree
+        let device = try XCTUnwrap(front.pairing(with: bree))
+        func remove(_ device: String, erase: Bool) async -> Bool? {
+            let answer = Answer()
+            let work = Task { @MainActor in answer.value = await front.remove(assistant: bree, device: device, erase: erase) }
+            await until("answered") {
+                hop.run()
+                return answer.value != nil
+            }
+            await work.value
+            return answer.value
+        }
+
+        phone.chat.failNextEndings(1)
+        var done = await remove(device, erase: false)
+        XCTAssertEqual(done, false)
+        XCTAssertEqual(front.complaint, .notForgotten(assistant: bree))
+        XCTAssertEqual(front.snapshot.phase, .paired)
+        XCTAssertEqual(stored(bree).map(\.text), ["the chat"])
+
+        done = await remove(String(repeating: "e", count: 64), erase: true)
+        XCTAssertEqual(done, true)
+        XCTAssertEqual(front.snapshot.phase, .paired)
+        XCTAssertEqual(stored(bree).map(\.text), ["the chat"])
+
+        for _ in 0..<2 {
+            done = await remove(device, erase: false)
+            XCTAssertEqual(done, true)
+            XCTAssertNil(front.scope)
+            XCTAssertEqual(stored(bree).map(\.text), ["the chat"])
+        }
+        // What another pairing left is never erased for this one, also while
+        // the chat on the screen is another assistant's.
+        let other = try keepAChatOfAnotherAssistant()
+        front.view(assistant: other)
+        await self.done(front)
+        hop.run()
+        XCTAssertEqual(front.shelf?.assistant, other)
+        done = await remove(String(repeating: "e", count: 64), erase: true)
+        XCTAssertEqual(done, true)
+        XCTAssertEqual(stored(bree).map(\.text), ["the chat"])
+        for _ in 0..<2 {
+            done = await remove(device, erase: true)
+            XCTAssertEqual(done, true)
+            XCTAssertTrue(stored(bree).isEmpty)
+        }
+        XCTAssertEqual(stored(other).count, 1)
+    }
+
     /// What is shown as the chat with an assistant: what the phone keeps
     /// of that assistant, and, only when the phone is paired with that
     /// very assistant, the chat of the pairing and what is held for it.

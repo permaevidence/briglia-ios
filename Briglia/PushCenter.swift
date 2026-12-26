@@ -26,6 +26,8 @@ final class PushCenter {
     private static let log = Logger(subsystem: "com.permaevidence.briglia", category: "push")
 
     private var enrollment: PushEnrollment?
+    private var attached = false
+    fileprivate private(set) var tokenOrder = 0
     private var launched = false
     private var ticker: Task<Void, Never>?
 
@@ -34,7 +36,8 @@ final class PushCenter {
 
     /// The live link hands over where the push address goes (its host).
     func attach(_ sink: PushAddressSink) {
-        guard enrollment == nil else { return }
+        guard !attached else { return }
+        attached = true
         guard let service = PushService.from(info: Bundle.main.infoDictionary) else {
             Self.log.notice("no push service in this build")
             return
@@ -47,19 +50,26 @@ final class PushCenter {
         }
         enrollment = PushEnrollment(service: service, worker: URLSessionPushWorker(service: service), store: store,
                                     now: { Date() }, sink: sink,
-                                    tokenGone: { Task { @MainActor in PushCenter.shared.askApple() } })
+                                    tokenGone: { Task { @MainActor in await PushCenter.shared.retryAppleIfNeeded() } })
         startIfReady()
     }
 
-    /// The application finished launching (its delegate).
+    /// Joining does not ask Apple, tick the worker or start a timer.
+    func refreshHosts() {
+        guard let enrollment else { return }
+        Task { await enrollment.refreshHosts() }
+    }
+
+    /// The application finished launching (its delegate). A tap on an alert
+    /// that starts the app arrives right after it.
     func launchedApplication() {
+        UNUserNotificationCenter.current().delegate = BrigliaAppDelegate.notifications
         launched = true
         startIfReady()
     }
 
     private func startIfReady() {
         guard launched, enrollment != nil, ticker == nil else { return }
-        UNUserNotificationCenter.current().delegate = BrigliaAppDelegate.notifications
         askApple()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
@@ -76,20 +86,28 @@ final class PushCenter {
         UIApplication.shared.registerForRemoteNotifications()
     }
 
+    private func retryAppleIfNeeded() async {
+        let order = tokenOrder
+        guard let enrollment, await enrollment.wantsAppleToken, order == tokenOrder else { return }
+        askApple()
+    }
+
     /// The app came to the front. (Codex round 1, R3) Apple is asked for its
     /// token again while none came, or the Worker said the last one is dead
     /// (also after a failed registration with Apple).
     func foreground() {
         guard let enrollment else { return }
         Task {
-            if await enrollment.wantsAppleToken { askApple() }
+            await retryAppleIfNeeded()
             await enrollment.tick()
         }
     }
 
     func tokenArrived(_ token: Data) {
         guard let enrollment else { return }
-        Task { await enrollment.tokenArrived(token) }
+        tokenOrder += 1
+        let order = tokenOrder
+        Task { await enrollment.tokenArrived(token, order: order) }
     }
 
     func registrationFailed(_ error: Error) {
@@ -100,9 +118,9 @@ final class PushCenter {
 
     /// A background push. True: it carried the Worker's nonce and a
     /// capability came of it.
-    func received(nonce: String?) async -> Bool {
-        guard let enrollment, let nonce else { return false }
-        return await enrollment.nonceArrived(nonce)
+    func received(nonce: String?, order: Int) async -> Bool {
+        guard let enrollment, let nonce, order == tokenOrder else { return false }
+        return await enrollment.nonceArrived(nonce, tokenOrder: order)
     }
 
     /// Asks once whether the Worker's alerts may be shown: when the chat of
@@ -132,6 +150,11 @@ final class PushCenter {
     nonisolated static func nonce(in userInfo: [AnyHashable: Any]) -> String? {
         (userInfo["briglia"] as? [String: Any])?["nonce"] as? String
     }
+
+    /// The route in an alert's payload; nil when it carries none, or not one.
+    nonisolated static func route(in userInfo: [AnyHashable: Any]) -> PushRoute? {
+        ((userInfo["briglia"] as? [String: Any])?["route"] as? String).flatMap(PushRoute.init)
+    }
 }
 
 /// A store for when Application Support cannot be found: nothing kept,
@@ -143,7 +166,7 @@ private struct UnavailablePushEnrollmentStore: PushEnrollmentStore {
 
 /// The application's delegate: Apple's push callbacks, nothing else.
 final class BrigliaAppDelegate: NSObject, UIApplicationDelegate {
-    static let notifications = ForegroundNotifications()
+    static let notifications = AlertNotifications()
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         PushCenter.shared.launchedApplication()
@@ -161,16 +184,25 @@ final class BrigliaAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
                      fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
         let nonce = PushCenter.nonce(in: userInfo)
+        let order = PushCenter.shared.tokenOrder
         Task { @MainActor in
-            let took = await PushCenter.shared.received(nonce: nonce)
+            let took = await PushCenter.shared.received(nonce: nonce, order: order)
             completionHandler(took ? .newData : .noData)
         }
     }
 }
 
-/// While the app is in front its chat shows what arrives: the Worker's
-/// "New message" is not shown over it.
-final class ForegroundNotifications: NSObject, UNUserNotificationCenterDelegate {
+/// The Worker's "New message" alerts. While the app is in front its chat
+/// shows what arrives: none is shown over it. A tap on one opens its chat.
+final class AlertNotifications: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let route = PushCenter.route(in: response.notification.request.content.userInfo)
+        let time = ContinuousClock().now
+        Task { @MainActor in NotificationTap.shared.tapped(route, at: time) }
+        completionHandler()
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([])

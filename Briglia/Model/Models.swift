@@ -33,6 +33,12 @@ struct Assistant: Identifiable, Equatable {
     var unread: Int
     var preview: String
     var accent: AssistantAccent
+    /// Only on rows published by AppStore, so even a delayed row tap
+    /// cannot open a replacement pairing under the same assistant key.
+    var chatTarget: AssistantTarget?
+    /// Only for a chat that is no longer connected: the picture its assistant
+    /// had last. Nil: not known.
+    var portrait: AssistantPanel.Portrait?
 }
 
 // MARK: - Messages
@@ -48,8 +54,9 @@ enum Sender: Equatable { case user, assistant }
 /// user sent again later (it is in the chat again, further down).
 /// `notSentTooLarge` (fifth slice, round 1, R10): a file the phone could not
 /// offer at all (no file host took it and it is too large for the relays):
-/// not a refusal of the computer, which never saw it.
-enum Delivery: Equatable { case sending, sent, seen, waiting, failed, refused, unknown, resent, notSentTooLarge }
+/// not a refusal of the computer, which never saw it. `notUploaded`: a file
+/// whose upload didn't finish, or the text that belongs to it.
+enum Delivery: Equatable { case sending, sent, seen, waiting, failed, refused, unknown, resent, notSentTooLarge, notUploaded }
 
 /// Why a pairing code was not taken.
 enum PairingProblem: Equatable {
@@ -61,6 +68,12 @@ enum PairingProblem: Equatable {
     case relay
     /// The phone is connected to an assistant already.
     case alreadyPaired
+    /// "Remove this computer" is not finished yet for the computer of this
+    /// code. The scanner goes on by itself when it is.
+    case removing
+    /// The phone may have a chat with this computer that it can't open just
+    /// now. A second connection beside it is never made.
+    case unreadable
     /// It could not be saved on the phone.
     case storage
     /// The user gave the pairing up before the code was looked at (the
@@ -84,6 +97,9 @@ struct AssistantTarget: Equatable {
     /// for it). A request to the computer asked through the question goes to
     /// that chat or nowhere; nil when there was none.
     var chat: String? = nil
+    /// Opaque, in-process identity of this store's route and composer
+    /// generation. Never persist it or send it to the computer.
+    var place: String? = nil
 }
 
 /// A pairing that is being made: the code was taken, and the computer has
@@ -135,7 +151,9 @@ struct FileShown: Equatable {
 
     /// (Round 1, R10) an outgoing file's delivery: a file the phone could
     /// not offer (`too_large_for_relays`) is not "refused by the computer".
+    /// Nor is one whose upload didn't finish, or its text (`not_uploaded`).
     static func outgoing(_ delivery: Delivery, code: String?) -> Delivery {
+        code == "not_uploaded" ? .notUploaded :
         code == "too_large_for_relays" ? .notSentTooLarge : delivery
     }
     var name: String
@@ -206,6 +224,9 @@ struct ChatMessage: Identifiable, Equatable {
     /// is not known). False for a text of an earlier connection while the
     /// phone is not connected to that assistant.
     var canRetry = true
+    /// Stamped on the copy given to a message row. A UUID alone is only
+    /// unique within its source and cannot identify a retry or a choice.
+    var chatTarget: AssistantTarget?
 
     init(id: UUID = UUID(), _ sender: Sender, at date: Date, _ text: String = "",
          attachments: [Attachment] = [], voice: VoiceNote? = nil, choices: [Choice] = [],

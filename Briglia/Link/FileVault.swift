@@ -158,9 +158,7 @@ final class DiskFileVault: FileVault, @unchecked Sendable {
     /// The folder's flush (the tests make it fail).
     var flush: (URL) throws -> Void = DurableFile.flushDirectory
 
-    init(directory: URL) {
-        self.directory = directory
-    }
+    init(directory: URL) { self.directory = directory }
 
     static func appDefault() -> DiskFileVault {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -295,6 +293,8 @@ struct FileConfiguration: Sendable {
     /// step longer per attempt, the last for ever, until the 72-hour sweep's
     /// final DELETE.
     var deleteRetryMilliseconds: [Int64] = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000]
+    /// How long a file that has to be uploaded waits for a connection.
+    var connectionWaitMilliseconds: Int64 = 4_000
 
     /// Production: https only, the default hosts, the app's container.
     static func production() -> FileConfiguration {

@@ -8,6 +8,8 @@ packages:
   # A verbatim snapshot of the shared engine; see Packages/BrigliaLink/SNAPSHOT.md.
   BrigliaLink:
     path: Packages/BrigliaLink
+  testpeer:
+    path: tools/testpeer
 targets:
   Briglia:
     type: application
@@ -143,15 +145,12 @@ targets:
         SWIFT_VERSION: "5.9"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGN_IDENTITY: ""
-  # The model's unit tests (Briglia/Model: the store the screens read, the
-  # seam's protocol, the sample data's link) with the link layer it needs,
-  # without the test peer: what a question on the screen acts on is decided
-  # there (`AppStore.stands`).
   BrigliaModelTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: BrigliaModelTests
+      - path: BrigliaTests/TestWorld.swift
       - path: Briglia/Link
         excludes:
           - LiveLink.swift
@@ -161,9 +160,13 @@ targets:
       - path: Share/ItemLoader.swift
     dependencies:
       - package: BrigliaLink
+      # Keep the peer's AssistantLink separate from the model's protocol.
+      - package: testpeer
+        product: PeerCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.modeltests
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BRIGLIA_MODEL_TESTS"
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
         CODE_SIGNING_ALLOWED: NO
@@ -183,6 +186,29 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
         TEST_TARGET_NAME: Briglia
+  # The iPhone's half of a joint run with a real computer. It runs inside the
+  # real app and uses the app's own store, so nothing is compiled twice here
+  # and BrigliaLink stays the app's copy. Skipped without a computer.
+  BrigliaJointTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: BrigliaJointTests
+    dependencies:
+      - target: Briglia
+      - package: BrigliaLink
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.permaevidence.briglia.jointtests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Briglia.app/Briglia"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
 schemes:
   Briglia:
     build:
@@ -207,3 +233,14 @@ schemes:
       config: Debug
       targets:
         - BrigliaUITests
+  BrigliaJoint:
+    build:
+      targets:
+        Briglia: all
+        BrigliaJointTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - BrigliaJointTests

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Briglia uses Face ID to verify your identity before you confirm permanent deletion of an assistant.</string>
 	<!-- (Push slice) the Worker of plan §7.2 and Apple's environment of
 	     this configuration, from build settings (project.yml):
 	     BRIGLIA_PUSH_SERVICE (empty: no push service, the default) and

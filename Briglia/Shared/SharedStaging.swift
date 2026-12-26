@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// (Build 5) **"Add to
@@ -14,6 +15,7 @@ import Foundation
 /// Layout, in the App Group container:
 ///
 ///     Briglia/targets.json             the app's: where items may be staged
+///     Briglia/targets.pending          no verified list available just now
 ///     Briglia/Staged/<id>/entry.json   one entry: written LAST (the commit)
 ///     Briglia/Staged/<id>/item-<n>     its files, copied before entry.json
 ///     Briglia/Staged/.work-<id>/       an entry being written (never read)
@@ -82,18 +84,141 @@ enum SharedStaging {
     // MARK: Where items may go
 
     struct Target: Codable, Equatable, Sendable {
-        /// The assistant's id (the computer's key, hex).
+        /// The assistant's existing link identity.
         var assistant: String
         var name: String
         /// Replaced whenever the chat behind it changes.
         var token: String
+        /// Display only, including the panel's hints for repeated names.
+        var computer: String?
+        /// Opaque comparison value for a verified computer membership.
+        var binding: UUID?
     }
 
     struct Targets: Codable, Equatable, Sendable {
         var targets: [Target]
-        /// The app's own key of each target's chat (`AppStore.composerPlace`):
-        /// the token is kept while it is the same. Not read by the extension.
+        /// Durable AppStore.chatKey, never the in-process composer place.
         var places: [String: String]
+
+        /// Never filter a corrupt or partial list down to a single choice.
+        var complete: Bool {
+            guard targets.count == places.count,
+                  Set(targets.map(\.assistant)).count == targets.count else { return false }
+            return targets.allSatisfy { target in
+                let id = target.assistant
+                guard !id.isEmpty, !id.contains("|"), !target.token.isEmpty,
+                      let key = places[id], key.hasPrefix(id + "|") else { return false }
+                return key.utf8.count > id.utf8.count + 1
+            }
+        }
+    }
+
+    /// Keep a failed publication separate from the last good tokens. In
+    /// particular, an old single target cannot authorize automatic staging
+    /// while the app knows another slot is still loading.
+    static func pauseChoices(root: URL) {
+        guard (try? choicesPaused(root: root)) == false else { return }
+        try? Data().write(to: root.appendingPathComponent("targets.pending"), options: .atomic)
+    }
+
+    private static func choicesPaused(root: URL) throws -> Bool {
+        let url = root.appendingPathComponent("targets.pending")
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.size] as? NSNumber)?.intValue == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            return true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
+    }
+
+    static func resumeChoices(root: URL) throws {
+        if try choicesPaused(root: root) {
+            try FileManager.default.removeItem(at: root.appendingPathComponent("targets.pending"))
+        }
+    }
+
+    static func offeredTargets(root: URL) -> TargetsFile {
+        guard (try? choicesPaused(root: root)) == false else { return .unreadable }
+        let file = loadTargets(root: root)
+        guard case .value(let list) = file else { return file }
+        // A writable Staged subfolder alone is insufficient. The app must
+        // also be able to replace or suspend the list in its parent.
+        guard list.complete, FileManager.default.isWritableFile(atPath: root.path),
+              (try? choicesPaused(root: root)) == false else { return .unreadable }
+        return file
+    }
+
+    /// The view only receives display strings and a handle scoped to one
+    /// presentation. Names, including the numbered hints, are never addresses.
+    struct Choice: Identifiable, Equatable, Sendable {
+        let id = UUID()
+        let name: String
+        let computer: String
+    }
+
+    final class Chooser {
+        let choices: [Choice]
+        private let places: [String: String]
+        private let routes: [UUID: Target]
+        private(set) var cancelled = false
+
+        init?(_ list: Targets, unnamed: String) {
+            guard list.complete, !list.targets.isEmpty else { return nil }
+            places = list.places
+            var routes: [UUID: Target] = [:]
+            // Legacy files lack headings. Give each unnamed link its own
+            // hint, stable under reordering just like AssistantPanel.
+            let unnamedIDs = list.targets.filter { ($0.computer ?? "").isEmpty }.map(\.assistant).sorted()
+            var used = Set<[String]>()
+            var labels: [String: Choice] = [:]
+            for target in list.targets.sorted(by: { $0.assistant < $1.assistant }) {
+                let trimmed = target.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = trimmed.isEmpty ? "Briglia" : trimmed
+                var heading = target.computer ?? ""
+                if let index = unnamedIDs.firstIndex(of: target.assistant) {
+                    heading = unnamedIDs.count > 1 ? "\(unnamed) · \(index + 1)" : unnamed
+                }
+                // Also handle a literal name that already includes a suffix.
+                var computer = heading
+                var number = 1
+                while !used.insert([name.lowercased(), computer.lowercased()]).inserted {
+                    number += 1
+                    computer = "\(heading) · \(number)"
+                }
+                let choice = Choice(name: name, computer: computer)
+                labels[target.assistant] = choice
+                routes[choice.id] = target
+            }
+            let rows = list.targets.compactMap { labels[$0.assistant] }
+            guard rows.count == list.targets.count else { return nil }
+            choices = rows
+            self.routes = routes
+        }
+
+        var automatic: Choice? { !cancelled && choices.count == 1 ? choices.first : nil }
+
+        func cancel() { cancelled = true }
+
+        func accepts(_ choice: Choice, root: URL) -> Bool {
+            guard !cancelled, choices.contains(choice), let target = routes[choice.id],
+                  case .value(let current) = SharedStaging.offeredTargets(root: root),
+                  current.places == places, current.targets.contains(target) else { return false }
+            return routes.values.allSatisfy { current.targets.contains($0) }
+        }
+
+        /// A cancelled or stale tap cannot fall through to the remaining row.
+        /// Check again after item providers have finished copying.
+        func commit(_ draft: Draft, selection: Choice) throws -> Bool {
+            guard accepts(selection, root: draft.root),
+                  let target = routes[selection.id], let key = places[target.assistant] else {
+                SharedStaging.abandon(draft)
+                return false
+            }
+            try SharedStaging.commit(draft, for: target, chatKey: key)
+            return true
+        }
     }
 
     static func readTargets(root: URL) -> Targets? {
@@ -127,7 +252,9 @@ enum SharedStaging {
 
     // MARK: Entries
 
-    enum Kind: String, Codable, Sendable { case photo, video, file }
+    /// `voice`: the app's own, a voice note whose chat was left while it was
+    /// being recorded (`ShareIntake.keep`). The share sheet never stages one.
+    enum Kind: String, Codable, Sendable { case photo, video, file, voice }
 
     struct Item: Codable, Equatable, Sendable {
         /// The file's name inside the entry's folder.
@@ -147,6 +274,19 @@ enum SharedStaging {
         var items: [Item]
         /// Links and text shared, in order: they go into the composer's text.
         var texts: [String]
+        var chatDigest: Data?
+        var binding: UUID?
+
+        /// Older manifests rely on the original assistant/token checks.
+        func matches(chatKey: String, target: Target) -> Bool {
+            if let binding, binding != target.binding { return false }
+            if let chatDigest, chatDigest != SharedStaging.digest(chatKey) { return false }
+            return true
+        }
+    }
+
+    private static func digest(_ key: String) -> Data {
+        Data(SHA256.hash(data: Data(key.utf8)))
     }
 
     static func stagedFolder(root: URL) -> URL { root.appendingPathComponent("Staged", isDirectory: true) }
@@ -182,19 +322,20 @@ enum SharedStaging {
         }
     }
 
-    static func begin(root: URL) throws -> Draft {
-        let id = UUID().uuidString
+    static func begin(root: URL, id: UUID = UUID()) throws -> Draft {
+        let id = id.uuidString
         let folder = stagedFolder(root: root).appendingPathComponent(".work-" + id, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return Draft(id: id, folder: folder, root: root)
     }
 
     /// The manifest, last, then the rename that makes it an entry.
-    static func commit(_ draft: Draft, for target: Target, now: Date = Date()) throws {
+    static func commit(_ draft: Draft, for target: Target, now: Date = Date(), chatKey: String? = nil) throws {
         let text = draft.texts.joined(separator: "\n")
         let entry = Entry(
             id: draft.id, created: now, assistant: target.assistant, token: target.token, items: draft.items,
-            texts: text.utf8.count > maximumTextBytes ? [prefix(text, bytes: maximumTextBytes)] : draft.texts)
+            texts: text.utf8.count > maximumTextBytes ? [prefix(text, bytes: maximumTextBytes)] : draft.texts,
+            chatDigest: chatKey.map(digest), binding: target.binding)
         let data = try JSONEncoder().encode(entry)
         try data.write(to: draft.folder.appendingPathComponent("entry.json"), options: .atomic)
         try FileManager.default.moveItem(at: draft.folder, to: stagedFolder(root: draft.root).appendingPathComponent(draft.id, isDirectory: true))

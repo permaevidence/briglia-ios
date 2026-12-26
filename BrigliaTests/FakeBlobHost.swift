@@ -21,6 +21,8 @@ final class FakeBlobHost: @unchecked Sendable {
         case chunked
         /// Uploads refused (403).
         case refuseUploads
+        /// Uploads refused as too large (413).
+        case tooLarge
         /// Requests are answered only once `release()` is called.
         case held
         /// (Slice 5, round 4) only requests whose path contains this text are
@@ -172,6 +174,7 @@ final class FakeBlobHost: @unchecked Sendable {
         case "PUT" where request.path == "/upload":
             guard request.headers["authorization"]?.hasPrefix("Nostr ") == true else { return (401, [], [], false) }
             if faults.contains(.refuseUploads) { return (403, [], [], false) }
+            if faults.contains(.tooLarge) { return (413, [], [], false) }
             let sha = BlobCipher.sha256Hex(request.body)
             guard request.headers["x-sha-256"].map({ $0.lowercased() == sha }) ?? true else { return (400, [], [], false) }
             lock.withLock {

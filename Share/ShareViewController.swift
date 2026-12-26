@@ -29,7 +29,9 @@ final class ShareViewController: UIViewController {
             completed = true
             self?.extensionContext?.completeRequest(returningItems: nil)
         }
-        model.cancel = { [weak self] in
+        model.onCancel = { [weak self] in
+            guard !completed else { return }
+            completed = true
             self?.extensionContext?.cancelRequest(withError: NSError(domain: "com.permaevidence.briglia.share", code: 1))
         }
         self.model = model
@@ -56,10 +58,11 @@ final class ShareModel {
         /// Briglia is not connected to a computer (or its container is not there).
         case notConnected
         /// More than one assistant: which one.
-        case choosing([SharedStaging.Target])
+        case choosing([SharedStaging.Choice])
+        case unavailable
         case adding
         /// Staged: "Added to Briglia — open Briglia to send."
-        case added(name: String, outcome: ItemLoader.Outcome)
+        case added(destination: SharedStaging.Choice?, outcome: ItemLoader.Outcome)
         /// Nothing of what was shared could be added.
         case nothing(ItemLoader.Outcome)
         case failed
@@ -69,7 +72,8 @@ final class ShareModel {
     let providers: [NSItemProvider]
     let root: URL?
     var finish: () -> Void = {}
-    var cancel: () -> Void = {}
+    var onCancel: () -> Void = {}
+    private var chooser: SharedStaging.Chooser?
 
     init(providers: [NSItemProvider], root: URL?) {
         self.providers = providers
@@ -77,22 +81,43 @@ final class ShareModel {
     }
 
     func start() {
-        guard let root, let targets = SharedStaging.readTargets(root: root)?.targets, !targets.isEmpty else {
-            phase = .notConnected
-            return
+        guard let root else { phase = .notConnected; return }
+        switch SharedStaging.offeredTargets(root: root) {
+        case .missing: phase = .notConnected
+        case .unreadable: phase = .unavailable
+        case .value(let list):
+            guard let chooser = SharedStaging.Chooser(list, unnamed: L("Separate connection")) else {
+                phase = list.targets.isEmpty ? .notConnected : .unavailable
+                return
+            }
+            self.chooser = chooser
+            phase = .choosing(chooser.choices)
+            if let only = chooser.automatic { add(for: only) }
         }
-        if targets.count == 1 { add(for: targets[0]) } else { phase = .choosing(targets) }
     }
 
-    func add(for target: SharedStaging.Target) {
-        guard let root else { return }
+    func cancel() {
+        if case .added = phase { return }
+        chooser?.cancel()
+        chooser = nil
+        onCancel()
+    }
+
+    func add(for choice: SharedStaging.Choice) {
+        guard case .choosing = phase, let root, let chooser else { return }
+        guard chooser.accepts(choice, root: root) else { phase = .unavailable; return }
         phase = .adding
         Task { @MainActor in
+            guard !chooser.cancelled else { return }
             guard var draft = try? SharedStaging.begin(root: root) else {
                 phase = .failed
                 return
             }
             var outcome = await ItemLoader(providers: providers).load(into: &draft)
+            guard !chooser.cancelled, !Task.isCancelled else {
+                SharedStaging.abandon(draft)
+                return
+            }
             outcome.textShortened = SharedStaging.textIsShortened(draft.texts)
             guard outcome.files + outcome.texts > 0 else {
                 SharedStaging.abandon(draft)
@@ -102,12 +127,10 @@ final class ShareModel {
             do {
                 // The targets are read again: an entry for a chat that ended
                 // while the sheet was open is not committed.
-                guard SharedStaging.readTargets(root: root)?.targets.contains(target) == true else {
-                    SharedStaging.abandon(draft)
-                    phase = .notConnected
+                guard try chooser.commit(draft, selection: choice) else {
+                    phase = .unavailable
                     return
                 }
-                try SharedStaging.commit(draft, for: target)
             } catch {
                 SharedStaging.abandon(draft)
                 phase = .failed
@@ -117,7 +140,7 @@ final class ShareModel {
                 CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(SharedStaging.stagedNotification as CFString), nil, nil, true)
             // Said, then the sheet closes by itself (later when something was
             // left out, so that it can be read; Done closes it at once).
-            phase = .added(name: target.name, outcome: outcome)
+            phase = .added(destination: chooser.automatic == nil ? choice : nil, outcome: outcome)
             let complete = outcome.overLimit == 0 && outcome.refused == 0 && !outcome.textShortened
             try? await Task.sleep(nanoseconds: complete ? 2_500_000_000 : 6_000_000_000)
             finish()
@@ -130,20 +153,20 @@ struct ShareSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                content
-                Spacer(minLength: 0)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    content
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .scrollBounceBehavior(.basedOnSize)
             .background(Palette.paper.ignoresSafeArea())
             .navigationTitle(Text("Add to Briglia"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if case .adding = model.phase {
-                        EmptyView()
-                    } else if case .added = model.phase {
+                    if case .added = model.phase {
                         EmptyView()
                     } else {
                         Button("Cancel") { model.cancel() }
@@ -152,6 +175,16 @@ struct ShareSheet: View {
             }
         }
         .tint(Palette.chestnut)
+    }
+
+    private func destination(_ choice: SharedStaging.Choice) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: choice.name).font(.body.weight(.medium)).foregroundStyle(Palette.ink)
+            Text(verbatim: choice.computer).font(.subheadline).foregroundStyle(Palette.inkSoft)
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder private var content: some View {
@@ -164,17 +197,21 @@ struct ShareSheet: View {
             }
             .font(.body)
             .foregroundStyle(Palette.ink)
+        case .unavailable:
+            Text("The chat list is unavailable or has changed. Open Briglia, then share again.")
+                .foregroundStyle(Palette.ink)
         case .choosing(let targets):
             Text("Add to which assistant?").font(.headline).foregroundStyle(Palette.ink)
             VStack(spacing: 8) {
-                ForEach(targets, id: \.assistant) { target in
+                ForEach(targets) { target in
                     Button { model.add(for: target) } label: {
                         HStack {
-                            Text(target.name.isEmpty ? "Briglia" : target.name).foregroundStyle(Palette.ink)
+                            destination(target)
                             Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(Palette.inkFaint)
+                            Image(systemName: "chevron.right").foregroundStyle(Palette.inkFaint).accessibilityHidden(true)
                         }
                         .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                         .frame(minHeight: 50)
                         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
@@ -188,12 +225,13 @@ struct ShareSheet: View {
                 ProgressView()
                 Text("Adding…").foregroundStyle(Palette.inkSoft)
             }
-        case .added(_, let outcome):
+        case .added(let choice, let outcome):
             Label {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Added to Briglia — open Briglia to send.")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Palette.ink)
+                    if let choice { destination(choice) }
                     if outcome.overLimit > 0 {
                         Text("Only 10 files can go in one message: the rest was not added.").font(.footnote).foregroundStyle(Palette.inkSoft)
                     }

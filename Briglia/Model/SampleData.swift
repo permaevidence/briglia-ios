@@ -12,6 +12,14 @@ enum SampleData {
                   unread: 1, preview: L("Your vitamin D result is back: 34 ng/mL, in range."), accent: .sage)
     }
 
+    /// Two more, for a computer with four (`-demoAssistants 4`).
+    static var more: [Assistant] {
+        ["Work", "Studio"].map {
+            Assistant(id: $0.lowercased(), name: $0, computer: "Mac mini", version: "0.2.71", state: .idle,
+                      unread: 0, preview: "", accent: .chestnut)
+        }
+    }
+
     private static func today(_ hour: Int, _ minute: Int) -> Date {
         Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: Date()) ?? Date()
     }

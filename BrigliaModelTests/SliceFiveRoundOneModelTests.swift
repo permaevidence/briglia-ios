@@ -25,6 +25,8 @@ final class SliceFiveRoundOneModelTests: XCTestCase {
     func testOutgoingFileTooLargeForTheRelaysIsNotARefusal() {
         XCTAssertEqual(FileShown.outgoing(.refused, code: "too_large_for_relays"), .notSentTooLarge)
         XCTAssertEqual(FileShown.outgoing(.refused, code: "stale"), .refused)
+        // Nor is one whose upload didn't finish, or the text that belongs to it.
+        XCTAssertEqual(FileShown.outgoing(.refused, code: ChatRow.notUploaded), .notUploaded)
         XCTAssertEqual(FileShown.outgoing(.seen, code: nil), .seen)
     }
 
@@ -33,6 +35,9 @@ final class SliceFiveRoundOneModelTests: XCTestCase {
         let keys = [
             "Receiving…", "This file could not be received.", "This file was not received.", "This file is empty and cannot be sent.",
             "This file is larger than 50 MB and cannot be sent.", "Not sent: too large without a file host", "The files could not be sent. Try again.",
+            "Not sent: the upload didn't finish",
+            "No connection. Your files are still here. Send them again when you're back online.",
+            "No connection. Your voice note is still here. Send it again when you're back online.",
         ]
         let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Briglia/it.lproj/Localizable.strings")

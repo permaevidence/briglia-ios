@@ -150,6 +150,7 @@ final class RoundThreeTests: XCTestCase {
             } else {
                 // The session ends without a wipe: a new one is opened.
                 let sessions = await phone.snapshot.sessions
+                await phone.host.background()
                 await phone.host.foreground()
                 let after = await phone.snapshot.sessions
                 XCTAssertEqual(after, sessions + 1, "the test did not end the session")
@@ -214,6 +215,7 @@ final class RoundThreeTests: XCTestCase {
         let late = (0..<hop.count).map { _ in hop.take(0) }
 
         // The host stops knowing which chat there is.
+        await phone.host.background()
         phone.disk.failNextSaves(1, thenUnreadable: true)
         await phone.host.foreground()
         hop.run()

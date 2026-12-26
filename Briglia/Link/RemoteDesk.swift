@@ -57,6 +57,18 @@ struct RemoteState: Sendable, Equatable {
         var version = ""
         var update = ""
         var updates: UpdateBlock?
+
+        /// Versions up to 0.2.83 refuse a question that says what the phone
+        /// understands, and answer nothing. They sent no `updates` either.
+        var ignoresQuestions: Bool {
+            !version.isEmpty && updates == nil && version.compare("0.2.84", options: .numeric) == .orderedAscending
+        }
+
+        /// Versions up to 0.2.86 know no list of assistants and no AI
+        /// choices in this form.
+        static func hasNoList(_ version: String) -> Bool {
+            !version.isEmpty && version.compare("0.2.86", options: .numeric) != .orderedDescending
+        }
     }
 
     struct Settings: Sendable, Equatable {
@@ -707,6 +719,7 @@ struct RemoteDesk: Sendable {
     }
 
     struct Report: Sendable, Equatable {
+        var operations = AssistantDesk.Report()
         var scope: ChatScope?
         var hasSeenUpdates = false
         var state: RemoteState?
@@ -718,6 +731,8 @@ struct RemoteDesk: Sendable {
         var stateAskedAt: Int64?
         /// A `state_get` is on its way.
         var asking = false
+        /// The connection is up, but the computer doesn't answer.
+        var unanswered = false
         var records: [Record] = []
         /// (Host picker) the Hosted by page's own state.
         var hostPicker = HostPickerReport()
@@ -810,11 +825,11 @@ struct RemoteDesk: Sendable {
 
     // Only the ordinary document advertises capabilities. Older link
     // schemas reject the extra member locally, before a request is made.
-    func stateGet(id: String, build: ([LinkJSON.Member]) throws -> ControlMessage = {
+    func stateGet(id: String, sections: [String] = RemoteState.sections, build: ([LinkJSON.Member]) throws -> ControlMessage = {
         try ControlMessage(.stateGet, $0)
     }) throws -> ControlMessage {
         let fields: [LinkJSON.Member] = [
-            .init("id", .string(id)), .init("sections", .array(RemoteState.sections.map { .string($0) })),
+            .init("id", .string(id)), .init("sections", .array(sections.map { .string($0) })),
         ]
         if hasSeenUpdates,
            let message = try? build(fields + [.init("caps", .array([.string(Self.updatesCapability)]))]) {
@@ -838,8 +853,39 @@ struct RemoteDesk: Sendable {
     /// last), so that an answer to an earlier one still counts.
     private(set) var asked: [(id: String, at: Int64)] = []
 
+    /// After this long without a word from the computer it is asked for its
+    /// `status` section alone. That also finds out that the word about a
+    /// task's end was lost, or that nobody answers any more.
+    static let quietMilliseconds: Int64 = 60_000
+    /// Something sent, or that question, without a word after it: asked
+    /// (once more) after this long.
+    static let askSoonMilliseconds: Int64 = 5_000
+    /// A computer that says nothing for this long after a relay took the
+    /// question doesn't answer.
+    static let answerMilliseconds: Int64 = 10_000
+    /// The last thing the computer said is that it works.
+    private var taskRuns = false
+    private var wantsTask = false
+    /// The question for the `status` section alone, while it has no answer.
+    private var taskAsk: (id: String, at: Int64)?
+    /// The computer's last word, or the start of the connection.
+    private var heardAt: Int64 = 0
+    /// Since then: the first question and the first thing the person sent,
+    /// and when a relay took each of the questions.
+    private var silentSince: Int64?
+    private var sentAt: Int64?
+    private var questions: Set<String> = []
+    private var taken: [String: Int64] = [:]
+    /// It answered a question through this connection. One that never does
+    /// is not called gone.
+    private var answersHere = false
+    /// It doesn't answer, although a relay took more than one question.
+    private(set) var unanswered = false
+
+    var operations = AssistantDesk()
+
     var report: Report {
-        Report(scope: scope, hasSeenUpdates: hasSeenUpdates, state: state, stateAt: stateAt, stateAskedAt: stateAskedAt, asking: !asked.isEmpty, records: records,
+        Report(operations: operations.report, scope: scope, hasSeenUpdates: hasSeenUpdates, state: state, stateAt: stateAt, stateAskedAt: stateAskedAt, asking: !asked.isEmpty, unanswered: unanswered, records: records,
                hostPicker: hostPickerReport)
     }
 
@@ -852,6 +898,7 @@ struct RemoteDesk: Sendable {
     @discardableResult
     mutating func turn(to next: ChatScope?) -> Bool {
         guard next != scope else { return false }
+        operations = AssistantDesk()
         scope = next
         state = nil
         stateAt = nil
@@ -860,6 +907,12 @@ struct RemoteDesk: Sendable {
         asked = []
         lastAskAt = nil
         wantsState = next != nil
+        taskRuns = false
+        wantsTask = false
+        taskAsk = nil
+        answersHere = false
+        unanswered = false
+        waitAgain(now: 0)
         // (Host picker) nothing read in the chat before counts; the page
         // stays open and starts a new budget.
         let open = host.open
@@ -882,6 +935,11 @@ struct RemoteDesk: Sendable {
     /// The `state_get` of this moment: its id was given to the link.
     mutating func asking(_ id: String, now: Int64) {
         wantsState = false
+        // The whole document says it too.
+        wantsTask = false
+        taskAsk = nil
+        silentSince = silentSince ?? now
+        questions.insert(id)
         lastAskAt = now
         asked.append((id, now))
         if asked.count > 4 { asked.removeFirst(asked.count - 4) }
@@ -890,10 +948,102 @@ struct RemoteDesk: Sendable {
         host.documentAsks = host.documentAsks.filter { entry in asked.contains { LinkText.same($0.id, entry.key) } }
     }
 
+    // MARK: Working or free
+
+    /// The computer said that a task began or ended. The first is on the
+    /// screen at once, and only what the task does is asked; after the
+    /// second everything is read once more.
+    mutating func took(working: Bool, now: Int64) {
+        guard scope != nil else { return }
+        // The steps on the screen are those of the task before.
+        if working, state?.status?.working != true { state?.status?.steps = [] }
+        state?.status?.working = working
+        taskRuns = working
+        if working { wantsTask = true } else { wantsState = true }
+    }
+
+    /// Whether the `status` section alone may be asked now: after a word
+    /// that a task began (never beside a question for the whole document),
+    /// and while the app is `inFront` as soon as the computer is silent.
+    func shouldAskTask(now: Int64, inFront: Bool) -> Bool {
+        guard scope != nil, state != nil, !wantsState, !(host.open && host.exhausted) else { return false }
+        if let last = lastAskAt, now - last < Self.askSpacingMilliseconds { return false }
+        if wantsTask, asked.isEmpty { return true }
+        guard inFront else { return false }
+        let last = max(heardAt, lastAskAt ?? 0)
+        if unanswered { return now - last >= Self.quietMilliseconds }
+        // Once more soon, because one lost question says nothing.
+        if !questions.isEmpty { return now - last >= (questions.count == 1 ? Self.askSoonMilliseconds : Self.askAgainMilliseconds) }
+        if let sentAt, now - sentAt >= Self.askSoonMilliseconds { return true }
+        return now - heardAt >= Self.quietMilliseconds
+    }
+
+    mutating func askingTask(_ id: String, now: Int64) {
+        wantsTask = false
+        taskAsk = (id, now)
+        lastAskAt = now
+        silentSince = silentSince ?? now
+        questions.insert(id)
+    }
+
+    // MARK: Does the computer answer?
+
+    /// Anything at all arrived from it.
+    mutating func heard(now: Int64) {
+        // What it was asked meanwhile is asked again.
+        if unanswered { wantsState = true }
+        unanswered = false
+        waitAgain(now: now)
+    }
+
+    /// The connection or the app in front began anew: so does every wait.
+    mutating func waitAgain(now: Int64) {
+        heardAt = now
+        silentSince = nil
+        sentAt = nil
+        questions = []
+        taken = [:]
+        if unanswered { wantsTask = true }
+    }
+
+    /// The person sent something. It has a receipt of its own.
+    mutating func sent(now: Int64) { sentAt = sentAt ?? now }
+
+    /// A relay has the question: from now on an answer can be expected.
+    mutating func relayTook(question id: String, now: Int64) {
+        if questions.contains(id), taken[id] == nil { taken[id] = now }
+    }
+
+    /// The app is in front and the connection up. Two questions were taken
+    /// by a relay and had their time, and nothing at all came back.
+    mutating func judgeSilence(now: Int64) {
+        guard answersHere, !unanswered, taken.count > 1, let first = taken.values.min(), let last = taken.values.max(),
+              now - first >= Self.answerMilliseconds, now - last >= Self.askSoonMilliseconds else { return }
+        unanswered = true
+        asked = []
+        taskAsk = nil
+    }
+
+    /// Questions without any answer for the usual time: whether the task
+    /// still runs is not known any more. It is still asked about.
+    mutating func expireTask(now: Int64) {
+        guard taskRuns, let silentSince, now - silentSince >= Self.inquiryMilliseconds else { return }
+        state?.status?.working = nil
+    }
+
     /// A `state` arrived. Taken only as the answer to a `state_get` of this
     /// chat (its id); the newest answer wins. True: taken.
     @discardableResult
     mutating func took(state message: ControlMessage, now: Int64) -> Bool {
+        if let ask = taskAsk, let id = message.requestID, LinkText.same(ask.id, id) {
+            guard let status = RemoteState.read(message)?.status else { return false }
+            taskAsk = nil
+            state?.status = status
+            taskRuns = status.working == true
+            answersHere = true
+            heard(now: now)
+            return true
+        }
         guard scope != nil, let id = message.requestID, let index = asked.firstIndex(where: { LinkText.same($0.id, id) }),
               let read = RemoteState.read(message) else { return false }
         // This one and every earlier ask are answered (an earlier answer
@@ -903,9 +1053,16 @@ struct RemoteDesk: Sendable {
         asked.removeFirst(index + 1)
         host.documentAsks = host.documentAsks.filter { entry in asked.contains { LinkText.same($0.id, entry.key) } }
         if let scope, read.status?.updates != nil { updateScopes.insert(scope) }
+        if let status = read.status {
+            operations.computer(ignoresQuestions: status.ignoresQuestions,
+                                hasNoList: RemoteState.Status.hasNoList(status.version))
+        }
         state = read
         stateAt = now
         stateAskedAt = askedAt
+        taskRuns = read.status?.working == true
+        answersHere = true
+        heard(now: now)
         host.seq += 1
         if let askSeq, let hosts = read.hosts { addReading(listing: false, askSeq: askSeq, hosts) }
         return true
@@ -1161,6 +1318,9 @@ struct RemoteDesk: Sendable {
     mutating func hostSessionOpened(now: Int64) {
         if let off = host.offlineSince, let since = host.since { host.since = since + max(0, now - off) }
         host.offlineSince = nil
+        // What had no answer was asked through the connection before.
+        answersHere = false
+        waitAgain(now: now)
     }
 
     /// One look of the page's loop (plan §10.1 "Refreshing", §10.2): asks

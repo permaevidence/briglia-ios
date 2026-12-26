@@ -12,6 +12,8 @@ struct WelcomeScreen: View {
     var body: some View {
         GeometryReader { proxy in
         let art = min(268, proxy.size.height * 0.32)
+        // Scrolls when large text needs more than the screen.
+        ScrollView {
         VStack(spacing: 0) {
             Spacer(minLength: 12)
             ZStack {
@@ -34,8 +36,8 @@ struct WelcomeScreen: View {
                 .padding(.horizontal, 24)
 
             VStack(alignment: .leading, spacing: 14) {
-                step(1, "On your computer, open **briglia menu**.")
-                step(2, "Choose **Phone app**. A code appears.")
+                step(1, "On your computer, open the Briglia app or **briglia menu**.")
+                step(2, "Choose **Pair your iPhone** (in the menu: **Phone app**). A code appears.")
                 step(3, "Scan the code with this phone.")
             }
             .padding(.top, 30)
@@ -75,7 +77,9 @@ struct WelcomeScreen: View {
                 .padding(.top, 6)
                 .padding(.bottom, 10)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+        }
+        .scrollBounceBehavior(.basedOnSize)
         }
         .background(Palette.paper.ignoresSafeArea())
     }
@@ -102,9 +106,11 @@ extension PairingProblem {
         case .notACode: return L("This is not a Briglia pairing code.")
         case .expired: return L("This code has expired. Show a new one on your computer.")
         case .relay: return L("This code cannot be used with this version of the app.")
-        case .alreadyPaired: return L("This phone is already connected to an assistant. Forget it first, in Settings, under Connection.")
+        case .alreadyPaired: return L("This computer is already connected, or is being connected right now. If it can't be reached, disconnect it in Settings first.")
+        case .removing: return L("This computer is still being removed from this phone. Wait a moment.")
+        case .unreadable: return L("This computer may already be connected, but its chat can't be opened right now. Try again.")
         case .storage: return L("The code could not be saved on this phone. Try again.")
-        case .withdrawn: return ""
+        case .withdrawn: return L("The connection was interrupted. Try again.")
         }
     }
 }
@@ -120,86 +126,160 @@ extension PairingProblem {
 /// picture of a code on a screen is drawn; tapping it "reads" the code.
 struct ScannerScreen: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    /// `paired`: the phone was connected to an assistant on this screen.
+    @Environment(\.scenePhase) private var phase
+    var isCurrent: () -> Bool = { true }
     var onDone: (_ paired: Bool) -> Void
 
+    @State private var scanner = PairingScanner()
     @State private var typing = false
-    @State private var code = ""
-    @State private var problem: PairingProblem?
-    @State private var asking = false
     @State private var cameraRefused = false
-    /// This screen's lifetime, as something that is not the view's own
-    /// state: a code the camera read, or a tap, that arrives after the
-    /// screen was closed finds it shut and is dropped.
-    @State private var door = PairingDoor()
+    @State private var cameraPaused = false
+    @State private var suspended = false
+    @State private var submitted = false
+    @AccessibilityFocusState private var reviewing: Bool
 
     private var usesCamera: Bool { store.isLive && CodeCamera.isAvailable && !typing && !cameraRefused }
+    private var problem: PairingProblem? { scanner.problem }
 
     var body: some View {
+        let input = scanner.input
         ZStack {
             Color.black.ignoresSafeArea()
-            if let wait = store.pairing {
-                PairingWaitView(wait: wait, onCancel: { store.cancelPairing() })
+            if suspended {
+                Color.black
+            } else if scanner.asking, let review = scanner.review {
+                PairingPage {
+                    let expires = Date(timeIntervalSince1970: Double(review.expires))
+                    PairingWaitView(wait: PairingWait(name: review.name, expires: expires)) {
+                        guard scanner.review?.id == review.id else { return }
+                        scanner.withdraw()
+                    }
+                }
             } else if !store.isLive {
                 FakeCameraFeed().ignoresSafeArea().opacity(0.9)
                 Viewfinder()
                     .frame(width: 262, height: 262)
                     .contentShape(Rectangle())
-                    .onTapGesture { store.pair(code: "demo") { _ in onDone(true) } }
+                    .onTapGesture {
+                        guard isCurrent(), scanner.door.isOpen else { return }
+                        scanner.close()
+                        store.pair(code: "demo") { _ in onDone(true) }
+                    }
                     .ignoresSafeArea()
                 cameraChrome
+            } else if usesCamera, let review = scanner.review {
+                VStack {
+                    closeButton
+                    ScrollView { confirmation(review).padding(.top, 36) }
+                }
+            } else if usesCamera && cameraPaused {
+                PairingPage { cameraChrome }
             } else if usesCamera {
-                CodeCamera(onCode: { submit($0) }, onRefused: { cameraRefused = true }).ignoresSafeArea()
+                CodeCamera(onCode: { text in
+                    guard phase == .active, isCurrent(), !cameraPaused else { return }
+                    scanner.read(text, input: input, camera: true)
+                    if scanner.review != nil { cameraPaused = true }
+                }, onRefused: {
+                    guard scanner.door.isOpen, scanner.input == input, scanner.review == nil else { return }
+                    scanner.withdraw()
+                    cameraRefused = true
+                }).id(input).ignoresSafeArea()
                 Viewfinder().frame(width: 262, height: 262).ignoresSafeArea()
-                cameraChrome
+                PairingPage { cameraChrome }
             } else {
-                typedEntry
+                ScrollView { typedEntry }.scrollDismissesKeyboard(.interactively)
             }
         }
         .preferredColorScheme(.dark)
-        // While the computer is being asked the screen is left by its
-        // buttons only (they give the pairing up): a sheet that is swiped
-        // away would leave the pairing going on unseen.
-        .interactiveDismissDisabled(store.pairing != nil || asking)
-        // However this screen goes (its button, or a sheet that is taken
-        // away under it): it is shut, and a submission of it that the host
-        // has not answered is given up.
-        .onDisappear {
-            let pending = door.isOpen && asking
-            door.shut()
-            if pending { store.cancelPairing() }
+        .interactiveDismissDisabled(scanner.asking)
+        .onAppear {
+            if phase == .background { suspended = true } else { scanner.open(store, isCurrent: isCurrent) }
         }
-        .onAppear { door.open() }
-        // What was said about a code is about that text: it goes as soon
-        // as the text is changed, and is never shown under an empty field.
-        .onChange(of: code) { _, _ in problem = nil }
-        // The computer answered: the phone is connected.
-        .onChange(of: store.hasConnection) { _, connected in
-            if connected { onDone(true) }
+        .onDisappear { scanner.close() }
+        .onChange(of: phase) { _, phase in
+            if phase == .background {
+                suspended = true
+                cameraPaused = true
+                scanner.close()
+            } else if phase == .active {
+                if suspended { scanner.open(store, isCurrent: isCurrent); suspended = false }
+                completeIfReady()
+            }
         }
+        .onChange(of: scanner.ready) { _, _ in completeIfReady() }
+        .onChange(of: store.revision) { _, _ in scanner.checkReview() }
+        .onChange(of: scanner.review?.id) { _, review in
+            if review != nil { cameraPaused = true }
+        }
+        .onChange(of: scanner.problem) { _, issue in
+            if issue == .storage || issue == .unreadable, !store.stateKnown, phase == .active { store.scannerRouter?.recover() }
+        }
+        .task(id: scanner.deadline) {
+            while scanner.deadline != nil && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                scanner.expireIfNeeded()
+            }
+        }
+    }
+
+    private func completeIfReady() {
+        guard phase == .active, isCurrent(), let row = scanner.ready, scanner.finish(row) else { return }
+        onDone(true)
+    }
+
+    private func confirmation(_ review: PairingScanner.Review) -> some View {
+        VStack(spacing: 14) {
+            Text("Connect a computer")
+                .font(.display(.title2))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($reviewing)
+            if !review.name.isEmpty {
+                VStack(spacing: 6) {
+                    Text("Name in the code")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text(verbatim: review.name).font(.headline)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Text("This iPhone will be able to use and manage all the assistants on this computer, including ones you create later. Only connect phones you trust.")
+                .font(.body)
+                .accessibilityIdentifier("pairing.disclosure")
+            Button("Connect") {
+                guard phase == .active, isCurrent(), scanner.door.isOpen,
+                      scanner.review?.id == review.id, !scanner.asking else { return }
+                submitted = true
+                scanner.connect(review.id)
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .accessibilityIdentifier("pairing.connect")
+            Button("Cancel") {
+                if scanner.review?.id == review.id { scanner.withdraw() }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .accessibilityIdentifier("pairing.decline")
+        }
+        .multilineTextAlignment(.center)
+        .foregroundStyle(.white)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        .id(review.id)
+        .onAppear { reviewing = true }
     }
 
     private var closeButton: some View {
         HStack {
             Button {
-                // The screen is closed: from here on nothing it was handed
-                // (a code the camera read a moment ago) starts a pairing.
-                door.shut()
-                // A pairing that is still being made is given up with the
-                // screen: also one whose code was handed over and that the
-                // host has not got to yet (nothing is reported of it so far).
-                if store.pairing != nil || asking { store.cancelPairing() }
-                // What this screen said about a pairing that was ended on
-                // the computer was seen here.
-                store.dismissPairingRemoved()
-                dismiss()
+                guard isCurrent(), scanner.door.isOpen else { return }
+                scanner.close()
+                if submitted, store.pairingRemoved != nil { store.dismissPairingRemoved() }
                 onDone(false)
             } label: {
                 Image(systemName: "xmark")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
                     .background(.white.opacity(0.16), in: Circle())
             }
             .accessibilityLabel(Text("Close"))
@@ -212,7 +292,8 @@ struct ScannerScreen: View {
 
     /// Over the camera's picture.
     private var cameraChrome: some View {
-        VStack(spacing: 0) {
+        let input = scanner.input
+        return VStack(spacing: 0) {
             closeButton
             Text("Scan the code on your computer")
                 .font(.display(.title2))
@@ -229,14 +310,27 @@ struct ScannerScreen: View {
                 } else if let removed = store.pairingRemoved {
                     Text(removed).foregroundStyle(Palette.warn).accessibilityIdentifier("pairing.removed")
                 } else {
-                    Text("Open **briglia menu** and choose **Phone app**.")
+                    Text("In the Briglia app: **Pair your iPhone**. In **briglia menu**: **Phone app**.")
                     Text("The code works for 10 minutes and only once.")
                         .foregroundStyle(.white.opacity(0.65))
                 }
                 if store.isLive {
-                    Button("Paste the code instead") { typing = true; problem = nil }
-                        .buttonStyle(QuietButtonStyle())
-                        .padding(.top, 6)
+                    if cameraPaused {
+                        Button("Scan the code") {
+                            guard scanner.input == input, !scanner.asking else { return }
+                            scanner.withdraw()
+                            cameraPaused = false
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                    }
+                    Button("Paste the code instead") {
+                        guard scanner.input == input, !scanner.asking else { return }
+                        scanner.withdraw()
+                        cameraPaused = false
+                        typing = true
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .padding(.top, 6)
                 }
             }
             .font(.subheadline)
@@ -249,7 +343,8 @@ struct ScannerScreen: View {
 
     /// The code as text: pasted, or typed.
     private var typedEntry: some View {
-        VStack(spacing: 0) {
+        let input = scanner.input
+        return VStack(spacing: 0) {
             closeButton
             Text("Paste the code from your computer")
                 .font(.display(.title2))
@@ -267,12 +362,19 @@ struct ScannerScreen: View {
                 .padding(.top, 10)
                 .padding(.horizontal, 32)
 
-            CodeField(text: $code)
+            if cameraRefused {
+                Button("Open iPhone Settings") { SystemSettings.open() }
+                    .buttonStyle(QuietButtonStyle())
+                    .padding(.top, 4)
+            }
+
+            CodeField(scanner: scanner, input: input)
+                .id(input)
                 .frame(height: 104)
                 .padding(8)
                 .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(alignment: .topLeading) {
-                    if code.isEmpty {
+                    if !scanner.hasText {
                         Text("Pairing code")
                             .font(.footnote.monospaced())
                             .foregroundStyle(.white.opacity(0.4))
@@ -307,53 +409,49 @@ struct ScannerScreen: View {
                     .accessibilityIdentifier("pairing.removed")
             }
 
-            Button("Connect") { submit(code) }
-                .buttonStyle(PrimaryButtonStyle())
-                .disabled(asking || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .padding(.horizontal, 24)
-                .padding(.top, 18)
-                .accessibilityIdentifier("pairing.connect")
+            if let review = scanner.review {
+                confirmation(review)
+            } else {
+                Button("Check code") { scanner.checkInput(input) }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(!scanner.hasText)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 18)
+                    .accessibilityIdentifier("pairing.connect")
 
-            if CodeCamera.isAvailable, !cameraRefused {
-                Button("Scan the code instead") { typing = false; problem = nil }
+                if CodeCamera.isAvailable, !cameraRefused {
+                    Button("Scan the code instead") {
+                        guard scanner.input == input, !scanner.asking else { return }
+                        scanner.withdraw()
+                        cameraPaused = false
+                        typing = false
+                    }
                     .buttonStyle(QuietButtonStyle())
                     .padding(.top, 4)
+                }
+                Text("The code works for 10 minutes and only once.")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .padding(.top, 12)
+                    .padding(.bottom, 20)
             }
-            Spacer()
-            Text("The code works for 10 minutes and only once.")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.65))
-                .padding(.bottom, 20)
-        }
-    }
-
-    /// Hands the code over. It holds a one-time secret: this screen keeps
-    /// it no longer than that.
-    private func submit(_ text: String) {
-        // A code that arrives after the screen was closed (the camera read
-        // it just before): nothing is asked of anyone.
-        guard door.isOpen, !asking else { return }
-        asking = true
-        problem = nil
-        // Another code: what was said about the pairing before it is over.
-        store.dismissPairingRemoved()
-        store.pair(code: text) { refused in
-            asking = false
-            // (Given up by this screen's own closing: nothing to say.)
-            problem = refused == .withdrawn ? nil : refused
-            if refused == nil { code = "" }
         }
     }
 }
 
-/// Whether a pairing screen is still there, for what reaches it late. A
-/// reference, so that a closure made before the screen was closed sees
-/// that it was.
-final class PairingDoor {
-    private(set) var isOpen = true
-    func shut() { isOpen = false }
-    /// The screen is on again (the same one, shown again).
-    func open() { isOpen = true }
+/// Keep the usual spacer layout, allowing the entire page to scroll
+/// when larger text or a shorter presentation needs more height.
+private struct PairingPage<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                content().frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
 }
 
 /// Where the pairing code is pasted or typed. A plain text view with every
@@ -361,12 +459,14 @@ final class PairingDoor {
 /// percent-encoding, and a keyboard that makes a dash of two hyphens, or
 /// corrects a word, would make another code of it.
 private struct CodeField: UIViewRepresentable {
-    @Binding var text: String
+    let scanner: PairingScanner
+    let input: UUID
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+    func makeCoordinator() -> Coordinator { Coordinator(scanner: scanner, input: input) }
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = Entry()
+        scanner.clearField = { [weak view] in view?.text = "" }
         view.delegate = context.coordinator
         view.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
         view.adjustsFontForContentSizeCategory = true
@@ -380,19 +480,36 @@ private struct CodeField: UIViewRepresentable {
         view.smartQuotesType = .no
         view.smartInsertDeleteType = .no
         view.keyboardType = .asciiCapable
+        view.isSecureTextEntry = true
         view.accessibilityIdentifier = "pairing.code"
         view.accessibilityLabel = L("Pairing code")
         return view
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != text { view.text = text }
+    func updateUIView(_ view: UITextView, context: Context) {}
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        view.delegate = nil
+        view.text = ""
+    }
+
+    private final class Entry: UITextView {
+        override var undoManager: UndoManager? { nil }
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
-        private let text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
-        func textViewDidChange(_ textView: UITextView) { text.wrappedValue = textView.text }
+        private let scanner: PairingScanner
+        private let input: UUID
+
+        init(scanner: PairingScanner, input: UUID) {
+            self.scanner = scanner
+            self.input = input
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            scanner.read(textView.text, input: input, camera: false)
+            if scanner.review != nil { textView.resignFirstResponder() }
+        }
     }
 }
 
@@ -494,19 +611,42 @@ struct PairedScreen: View {
     var onStart: () -> Void
 
     var body: some View {
+        PairingPage { page }
+            .background(Palette.paper.ignoresSafeArea())
+    }
+
+    private var page: some View {
         let assistant = store.current
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             Spacer(minLength: 20)
-            Avatar(accent: .chestnut, size: 128)
+            if store.isLive, let portrait = store.assistantPanel.current?.portrait, portrait != .bree {
+                Image(portrait.still).resizable().scaledToFit().frame(height: 190).accessibilityHidden(true)
+            } else {
+                Avatar(accent: .chestnut, size: 128)
+            }
             Text(String(format: L("%@ is ready"), assistant?.name ?? "Bree"))
                 .font(.display(.largeTitle, weight: .bold))
                 .foregroundStyle(Palette.ink)
                 .padding(.top, 22)
                 .accessibilityIdentifier("paired.title")
-            // The computer's name comes with Status (stage S7); the phone's
-            // name and notifications with their own stages. On the real
-            // link layer nothing is shown as if it were known or settable.
-            if !store.isLive {
+            // Only a directory on this exact authenticated main link can
+            // supply a computer and roster. Older peers can start at once.
+            if store.isLive, let computer = store.pairedComputers.first(where: { $0.main == store.target }) {
+                VStack(spacing: 8) {
+                    Label {
+                        Text(String(format: L("Paired with %@"), computer.name))
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.ok)
+                    }
+                    .font(.body.weight(.medium))
+                    Text(verbatim: computer.members.map(\.name).joined(separator: ", "))
+                        .font(.body)
+                }
+                .foregroundStyle(Palette.inkSoft)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+                .padding(.top, 12)
+            } else if !store.isLive {
                 Label {
                     Text(String(format: L("Paired with %@"), assistant?.computer ?? "Mac mini"))
                 } icon: {
@@ -548,7 +688,6 @@ struct PairedScreen: View {
                 .padding(.bottom, 16)
                 .accessibilityIdentifier("paired.start")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.paper.ignoresSafeArea())
+        .frame(maxWidth: .infinity)
     }
 }

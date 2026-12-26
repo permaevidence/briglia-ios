@@ -173,6 +173,7 @@ struct HostedByRow: View {
 struct ModelSettings: View {
     @Environment(AppStore.self) private var store
     @Environment(ProviderDraft.self) private var draft
+    @Environment(\.settingsLayout) private var layout
     @Binding var path: [SettingsPage]
 
     var body: some View {
@@ -204,19 +205,22 @@ struct ModelSettings: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        Button { draft.detailID = provider.id; path.append(.providerDetail) } label: {
-                            Image(systemName: "ellipsis.circle").font(.title3).foregroundStyle(Palette.inkSoft)
+                        if !layout.several {
+                            Button { draft.detailID = provider.id; path.append(.providerDetail) } label: {
+                                Image(systemName: "ellipsis.circle").font(.title3).foregroundStyle(Palette.inkSoft)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(Text("Manage this provider"))
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(Text("Manage this provider"))
                     }
                 }
                 // (Settings layout) quieter: keys, ChatGPT sign-in and servers
                 // are reached from here and from each provider's "…".
-                Button { path.append(.addProvider) } label: {
-                    Label("Add a provider", systemImage: "plus.circle")
+                if layout.several {
+                    SettingsRow(page: .accounts, title: "Accounts and keys", symbol: "key", value: "")
+                } else {
+                    AddProviderButton(path: $path)
                 }
-                .accessibilityIdentifier("providers.add")
             } header: { Text("Provider") } footer: {
                 Text("The provider is the service that runs the model. Tap one to use it.")
             }

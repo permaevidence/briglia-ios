@@ -2,7 +2,9 @@ import SwiftUI
 
 enum SettingsPage: String, Hashable {
     case status, model, modelAdvanced, anotherModel, providerDetail, addProvider, addKey, addModel, chatGPT, addServer
-    case web, helpers, memory, spending, voice, notifications, assistants, connection, advanced, about
+    case web, helpers, memory, spending, voice, notifications, assistants, connection, advanced, about, licences
+    /// With several assistants only: the computer's accounts and update notices.
+    case accounts, updates
 
     /// (Settings layout, 2026-11-30, the owner's request) the pages that
     /// are opened from Advanced: a page opened directly (`-page`, Status's
@@ -19,19 +21,33 @@ enum SettingsPage: String, Hashable {
 
 /// Everything Telegram users set with slash commands, in plain words.
 /// Status is the first row, so it is one step away when the assistant is idle.
+@MainActor
 struct SettingsScreen: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    private let presentation: ChatPresentation
+    private let page: ChatPresentation.Page
+    private let canEdit: () -> Bool
     @State private var path: [SettingsPage]
     @State private var draft: ProviderDraft
     /// A question is about the assistant it was opened for (`AssistantTarget`).
     @State private var renaming: AssistantTarget?
     @State private var newName = ""
+    @State private var disconnect = ComputerDisconnectControls()
+    /// Decided when Settings opens, so that no row moves under the finger.
+    @State private var several: Bool
+    /// Kept while the list of assistants is only being read again.
+    @State private var reach: SettingsReach?
+    @AccessibilityFocusState private var readingDisconnect: Bool
     var onAddAssistant: () -> Void = { }
 
     /// `initialName` opens a page directly. Besides the page names it accepts
     /// a few review states: addkeyfailed, addkeychecking, chatgptwaiting.
-    init(initialName: String? = nil, onAddAssistant: @escaping () -> Void = { }) {
+    init(initialName: String? = nil, several: Bool = false, presentation: ChatPresentation, page: ChatPresentation.Page,
+         canEdit: @escaping () -> Bool, onAddAssistant: @escaping () -> Void = { }) {
+        self.presentation = presentation
+        self.page = page
+        self.canEdit = canEdit
         let draft = ProviderDraft()
         var path: [SettingsPage] = []
         switch initialName ?? "" {
@@ -52,72 +68,103 @@ struct SettingsScreen: View {
         // (Settings layout) the pages' shown names, besides their old ones.
         case "provider": path = [.model]
         case "context": path = [.advanced, .memory]
+        case "accounts": path = [several ? .accounts : .model]
         case let name:
             if let page = SettingsPage(rawValue: name) { path = page.isUnderAdvanced ? [.advanced, page] : [page] }
         }
+        // With several assistants these pages are on the top level.
+        if several, path.count > 1 { path.removeAll { $0 == .advanced } }
+        _several = State(initialValue: several)
         _path = State(initialValue: path)
         _draft = State(initialValue: draft)
         self.onAddAssistant = onAddAssistant
     }
 
+    private var navigation: Binding<[SettingsPage]> {
+        Binding(get: { path }, set: { next in
+            guard path != next, disconnect.model == nil else { return }
+            presentation.settingsNavigation(atRoot: Self.hostsEditor(next), from: page)
+            path = next
+        })
+    }
+
+    private var atRoot: Bool { path.isEmpty && editable }
+    /// The settings page of an assistant opens over the first page and over
+    /// the list of assistants.
+    private var editable: Bool { Self.hostsEditor(path) && renaming == nil && canEdit() }
+    private static func hostsEditor(_ path: [SettingsPage]) -> Bool { path.isEmpty || path.last == .assistants }
+
+    private var disconnectEditable: Bool {
+        phase == .active && atRoot && presentation.editor == nil && !presentation.hasHandoff &&
+            presentation.visible(page, in: store) && store.scannerConsent?.active == nil
+    }
+
+    private func done() {
+        guard presentation.editor == nil else { return }
+        presentation.dismiss(page)
+    }
+
     var body: some View {
+        let editor = presentation.editor
+        let owned = editor.map { editable && presentation.ownsEditor($0, from: page, in: store) }
+        let binding = Binding<AssistantSettingsModel?>(get: {
+            guard owned == true, presentation.editor === editor else { return nil }
+            return editor
+        }, set: { next in
+            if next == nil, let editor { presentation.dismissEditor(editor, from: page) }
+        })
+        settings
+            .sheet(item: binding) { model in
+                if editable, presentation.ownsEditor(model, from: page, in: store) {
+                    AssistantSettingsSheet(model) { completion in
+                        guard phase == .active, editable else { return }
+                        presentation.applied(completion, editor: model, from: page, in: store)
+                    }
+                    .id(model.id)
+                    .presentationCompactAdaptation(.sheet)
+                    .onDisappear { presentation.editorDisappeared(model, from: page) }
+                }
+            }
+            .onChange(of: owned, initial: true) { _, valid in
+                if valid == false, let editor, presentation.editor === editor {
+                    presentation.invalidateSettings(from: page)
+                }
+            }
+            .onChange(of: disconnectEditable) { _, editable in
+                if !editable { disconnect.close() }
+            }
+            .onAppear { presentation.settingsNavigation(atRoot: Self.hostsEditor(path), from: page) }
+            .onDisappear {
+                disconnect.close()
+                presentation.settingsNavigation(atRoot: false, from: page)
+            }
+    }
+
+    private var settings: some View {
         let assistant = store.current
-        NavigationStack(path: $path) {
+        return NavigationStack(path: navigation) {
             Group {
-            if assistant?.state.isDisconnected == true {
+            if assistant?.state.isDisconnected == true && disconnect.model == nil {
                 // A chat the phone keeps of an assistant it is no longer
                 // connected to: there is nothing to set, only the chat.
-                KeptChatSettings(onDone: { dismiss() })
+                KeptChatSettings(onDone: done)
             } else {
-            List {
-                if store.isRemote { RemoteReadingRow() }
-                Section {
-                    Button { newName = assistant?.name ?? ""; renaming = store.target } label: {
-                        HStack(spacing: 14) {
-                            Avatar(accent: assistant?.accent ?? .chestnut, size: 54)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(assistant?.name ?? "").font(.display(.title3)).foregroundStyle(Palette.ink)
-                                // The computer's name and version come with Status
-                                // (not connected yet on the real link layer).
-                                if !(assistant?.computer ?? "").isEmpty {
-                                    Text(String(format: L("On %@ · Briglia %@"), assistant?.computer ?? "", assistant?.version ?? ""))
-                                        .font(.footnote).foregroundStyle(Palette.inkSoft)
-                                }
-                            }
-                            Spacer()
-                            if store.namesAreEditable {
-                                Text("Rename").font(.subheadline).foregroundStyle(Palette.chestnut)
-                            }
+            ScrollViewReader { reader in
+                List {
+                    // The selected chat can become read-only before the
+                    // router finishes disconnecting the other assistants.
+                    if assistant?.state.isDisconnected != true {
+                        Group {
+                            if several { groupedRows(assistant) } else { rootRows(assistant) }
                         }
-                        .padding(.vertical, 4)
+                        .disabled(disconnect.model != nil)
                     }
-                    .buttonStyle(.plain)
-                    // (Round 2, RR1; the owner's decision) the assistant's
-                    // name is the computer's: read-only here.
-                    .disabled(!store.namesAreEditable)
-                    .accessibilityIdentifier("settings.assistantName")
-                    if !store.namesAreEditable {
-                        Text("To change the name, change it on your computer.")
-                            .font(.footnote).foregroundStyle(Palette.inkSoft)
-                            .accessibilityIdentifier("settings.nameOnComputer")
-                    }
-                    SettingsRow(page: .status, title: "Status", symbol: "waveform.path.ecg", value: stateWord(assistant))
+                    disconnectSection
                 }
-
-                // (Settings layout, 2026-11-30, the owner's request) the top
-                // level is the provider, the assistants and their pairings,
-                // and Advanced; Web, Helpers, Voice notes, Context, Spending,
-                // Notifications and Connection are on Advanced.
-                Section {
-                    SettingsRow(page: .model, title: "Provider", symbol: "brain", value: store.currentModelName)
-                    SettingsRow(page: .assistants, title: "Assistants", symbol: "person.crop.circle", value: "\(store.assistants.count)")
-                }
-
-                Section {
-                    SettingsRow(page: .advanced, title: "Advanced", symbol: "wrench.and.screwdriver", value: "")
-                    SettingsRow(page: .about, title: "About", symbol: "info.circle", value: "")
-                } footer: {
-                    Text("Restoring a backup and deleting all data stay on your computer, in briglia menu.")
+                .onChange(of: disconnect.model?.state) {
+                    guard let model = disconnect.model, disconnectEditable else { return }
+                    reader.scrollTo(model.id, anchor: .top)
+                    readingDisconnect = true
                 }
             }
             .settingsList()
@@ -128,7 +175,7 @@ struct SettingsScreen: View {
             .readsRemote(store)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }.fontWeight(.semibold)
+                    Button("Done", action: done).fontWeight(.semibold)
                 }
             }
             }
@@ -155,10 +202,16 @@ struct SettingsScreen: View {
                     case .spending: SpendingSettings()
                     case .voice: VoiceSettings()
                     case .notifications: NotificationSettings()
-                    case .assistants: AssistantsSettings(onAdd: onAddAssistant, onForget: { dismiss() })
+                    case .assistants:
+                        AssistantsSettings(presentation: presentation, page: self.page, canEdit: { phase == .active && editable }, onAdd: {
+                            if path.last == .assistants { onAddAssistant() }
+                        }, onForget: done)
                     case .connection: ConnectionSettings()
                     case .advanced: AdvancedSettings()
                     case .about: AboutSettings()
+                    case .licences: LicencesPage()
+                    case .accounts: AccountsSettings(path: $path)
+                    case .updates: UpdateNoticeSettings()
                     }
                     }
                 }
@@ -175,6 +228,226 @@ struct SettingsScreen: View {
         }
         .tint(Palette.chestnut)
         .environment(draft)
+        .environment(\.settingsLayout, SettingsLayout(several: several, reach: reach))
+        .onChange(of: SettingsReach(store), initial: true) { _, now in
+            if let now { reach = now }
+        }
+        .onChange(of: store.target) { _, _ in reach = SettingsReach(store) }
+    }
+
+    /// Several assistants: every setting stands under the one it belongs to.
+    /// The same rows and pages as with one assistant.
+    @ViewBuilder private func groupedRows(_ assistant: Assistant?) -> some View {
+        if store.isRemote { RemoteReadingRow() }
+        Section {
+            assistantRow(assistant)
+            SettingsRow(page: .status, title: "Status", symbol: "waveform.path.ecg", value: stateWord(assistant))
+        }
+        Section {
+            SettingsRow(page: .model, title: "Provider", symbol: "brain", value: store.currentModelName)
+            SettingsLinks(group: .assistant)
+        } header: { Text("This assistant") }
+        Section {
+            SettingsRow(page: .accounts, title: "Accounts and keys", symbol: "key", value: "")
+            SettingsLinks(group: .computer)
+        } header: { Text("This computer") }
+        Section {
+            SettingsLinks(group: .phone)
+        } header: { Text("This iPhone") }
+        Section {
+            SettingsRow(page: .assistants, title: "Assistants", symbol: "person.crop.circle", value: "\(store.assistants.count)")
+            SettingsRow(page: .advanced, title: "Advanced", symbol: "wrench.and.screwdriver", value: "")
+            SettingsRow(page: .about, title: "About", symbol: "info.circle", value: "")
+        } footer: {
+            Text("Restoring a backup and deleting all data stay on your computer, in briglia menu.")
+        }
+    }
+
+    @ViewBuilder private func rootRows(_ assistant: Assistant?) -> some View {
+        if store.isRemote { RemoteReadingRow() }
+        Section {
+            assistantRow(assistant)
+            SettingsRow(page: .status, title: "Status", symbol: "waveform.path.ecg", value: stateWord(assistant))
+        }
+
+        // (Settings layout, 2026-11-30, the owner's request) the top
+        // level is the provider, the assistants and their pairings,
+        // and Advanced; Web, Helpers, Voice notes, Context, Spending,
+        // Notifications and Connection are on Advanced.
+        Section {
+            SettingsRow(page: .model, title: "Provider", symbol: "brain", value: store.currentModelName)
+            SettingsRow(page: .assistants, title: "Assistants", symbol: "person.crop.circle", value: "\(store.assistants.count)")
+        }
+
+        Section {
+            SettingsRow(page: .advanced, title: "Advanced", symbol: "wrench.and.screwdriver", value: "")
+            SettingsRow(page: .about, title: "About", symbol: "info.circle", value: "")
+        } footer: {
+            Text("Restoring a backup and deleting all data stay on your computer, in briglia menu.")
+        }
+    }
+
+    @ViewBuilder private var disconnectSection: some View {
+        if disconnectEditable {
+            if let model = disconnect.model {
+                let step = model.state
+                Section {
+                    disconnectPrompt(model, step: step)
+                        .id(model.id)
+                        .accessibilityFocused($readingDisconnect)
+                    disconnectButtons(model, step: step)
+                }
+            } else if let action = presentation.computerDisconnectAction(from: page, in: store) {
+                Section {
+                    Button("disconnect.remove", role: .destructive) {
+                        disconnect.open(action, from: page, presenter: presentation, in: store, editable: disconnectEditable)
+                    }
+                    .accessibilityValue(Text(verbatim: action.computerLabel))
+                    .accessibilityIdentifier("settings.disconnect")
+                    if disconnect.unavailable == action {
+                        Text("disconnect.unavailable").foregroundStyle(Palette.stop)
+                    }
+                } header: {
+                    Text(verbatim: action.name).textCase(nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func disconnectPrompt(_ model: ComputerDisconnectModel, step: ComputerDisconnectModel.State) -> some View {
+        let label = model.computerLabel
+        switch step {
+        case .choosing, .confirming:
+            VStack(alignment: .leading, spacing: 8) {
+                if case .confirming(let button) = step {
+                    let erasing = button.disposition == .erase
+                    Text(verbatim: String(format: L(erasing ? "disconnect.eraseQuestion" : "disconnect.keepQuestion"),
+                                          button.computerLabel)).font(.headline)
+                    Text(erasing ? L("disconnect.eraseImpact") : L("disconnect.keepImpact"))
+                        .foregroundStyle(erasing ? Palette.stop : Palette.ink)
+                    Text(verbatim: disconnectImpact(model))
+                } else {
+                    Text(verbatim: String(format: L("disconnect.choose"), label)).font(.headline)
+                    Text(verbatim: disconnectImpact(model) + " " + L(model.chatCount == 1 ? "disconnect.staysOne" : "disconnect.stays"))
+                    switch model.contact(in: store) {
+                    case .reached: EmptyView()
+                    case .computerAway: Text(verbatim: String(format: L("disconnect.away"), label))
+                    case .phoneOffline: Text("disconnect.offline")
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+        case .executing:
+            ProgressView(String(format: L("disconnect.removing"), label))
+        case .kept:
+            Text(verbatim: String(format: L("disconnect.kept"), label))
+        case .erased:
+            Text(verbatim: String(format: L("disconnect.erased"), label))
+        case .unconfirmed:
+            Text(verbatim: String(format: L("disconnect.unconfirmed"), label)).foregroundStyle(Palette.stop)
+        case .refused:
+            Text("disconnect.unavailable").foregroundStyle(Palette.stop)
+        }
+    }
+
+    private func disconnectImpact(_ model: ComputerDisconnectModel) -> String {
+        model.chatCount == 1 ? String(format: L("disconnect.impactOne"), model.computerLabel)
+            : String(format: L("disconnect.impact"), model.chatCount, model.computerLabel)
+    }
+
+    @ViewBuilder private func disconnectButtons(_ model: ComputerDisconnectModel, step: ComputerDisconnectModel.State) -> some View {
+        switch step {
+        case .choosing:
+            Button("disconnect.keep") { disconnect.choose(.keep, on: model, editable: disconnectEditable) }
+                .accessibilityIdentifier("settings.disconnect.keep")
+            Button("disconnect.erase", role: .destructive) {
+                disconnect.choose(.erase, on: model, editable: disconnectEditable)
+            }
+            .accessibilityIdentifier("settings.disconnect.erase")
+            Button("Cancel", role: .cancel) { disconnect.dismiss(model, at: step) }
+                .keyboardShortcut(.cancelAction)
+        case .confirming(let button):
+            Button("Cancel", role: .cancel) { disconnect.dismiss(model, at: step) }
+                .keyboardShortcut(.cancelAction)
+            let erasing = button.disposition == .erase
+            Button(role: erasing ? .destructive : nil) {
+                guard disconnectEditable else {
+                    disconnect.dismiss(model, at: step)
+                    return
+                }
+                Task { @MainActor in
+                    await disconnect.confirm(button, on: model, editable: disconnectEditable)
+                }
+            } label: {
+                Text(erasing ? L("disconnect.confirmErase") : L("disconnect.confirmKeep"))
+            }
+            .accessibilityValue(Text(verbatim: button.computerLabel))
+            .accessibilityIdentifier(erasing ? "settings.disconnect.confirmErase" : "settings.disconnect.confirmKeep")
+        case .kept, .erased, .refused, .unconfirmed:
+            Button("Close") { disconnect.dismiss(model, at: step) }
+        case .executing:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder private func assistantRow(_ assistant: Assistant?) -> some View {
+        let action = presentation.assistantAction(from: page, in: store)
+        let scope = action?.scope ?? AssistantSettingsScope(from: page.origin, in: store)
+        let obstacle = atRoot && phase == .active ? presentation.assistantObstacle(from: page, in: store) : nil
+        let name = scope?.entry.name ?? assistant?.name ?? ""
+        let computer = scope?.computerLabel ?? assistant?.computer ?? ""
+        let version = assistant?.version ?? ""
+        let character = scope.map { String(format: L("manage.character"), $0.entry.character.rawValue.capitalized) }
+        // The same picture as above the chat, also while the list is read again.
+        let row = store.assistantPanel.current
+        Button {
+            guard disconnect.model == nil else { return }
+            if let action {
+                guard phase == .active, atRoot else { return }
+                presentation.editAssistant(action, from: page, in: store) { AssistantSettingsFlow(store: $0) }
+            } else if store.namesAreEditable {
+                newName = name
+                renaming = store.target
+            }
+        } label: {
+            HStack(spacing: 14) {
+                AssistantPortrait(portrait: row?.portrait, accent: assistant?.accent ?? .chestnut, size: 54,
+                                  kept: row?.state == .disconnected)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: name).font(.display(.title3)).foregroundStyle(Palette.ink)
+                    if !computer.isEmpty {
+                        Text(verbatim: version.isEmpty ? computer : String(format: L("On %@ · Briglia %@"), computer, version))
+                            .font(.footnote).foregroundStyle(Palette.inkSoft)
+                    }
+                }
+                Spacer()
+                if scope != nil || obstacle != nil {
+                    Text("manage.edit").font(.subheadline)
+                        .foregroundStyle(obstacle == nil ? Palette.chestnut : Palette.inkFaint)
+                } else if store.namesAreEditable {
+                    Text("Rename").font(.subheadline).foregroundStyle(Palette.chestnut)
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!store.namesAreEditable && (action == nil || !atRoot || phase != .active))
+        .accessibilityValue(Text(verbatim: character ?? ""))
+        .accessibilityIdentifier("settings.assistantName")
+        if let obstacle {
+            // The note at the top of the page may already say it.
+            if store.remote?.loaded == true || store.assistantPanel.current?.state != .unreachable {
+                Text(verbatim: obstacle.text)
+                    .font(.footnote).foregroundStyle(Palette.inkSoft)
+                    .accessibilityIdentifier("settings.nameWhy")
+            }
+        } else if scope == nil && !store.namesAreEditable {
+            Text("To change the name, change it on your computer.")
+                .font(.footnote).foregroundStyle(Palette.inkSoft)
+                .accessibilityIdentifier("settings.nameOnComputer")
+        }
     }
 
     /// The pages of the real link layer, paired (`RemoteSettings.swift`);
@@ -202,11 +475,17 @@ struct SettingsScreen: View {
     }
 
     private func stateWord(_ assistant: Assistant?) -> String {
+        let panel = store.assistantPanel
+        switch panel.current?.state {
+        case .off: return L("assistants.off")
+        case .failed: return L("assistants.failed")
+        default: break
+        }
         switch assistant?.state ?? .idle {
         case .idle: return L("Ready")
         case .unknown: return L("Not known yet")
         case .working: return L("Working")
-        case .offline: return L("Computer offline")
+        case .offline: return several || panel.listsCurrent ? L("Not reachable") : L("Computer offline")
         case .connecting: return L("Connecting…")
         case .disconnected: return L("No longer connected")
         }
@@ -241,28 +520,57 @@ struct SettingsRow: View {
 /// rows on the sample data and the real link layer; each value only as the
 /// computer's document said it.
 struct AdvancedLinks: View {
+    var body: some View {
+        Section { SettingsLinks(group: .tools) } header: { Text("Tools") }
+        Section { SettingsLinks(group: .contextAndCost) } header: { Text("Context and cost") }
+        Section { SettingsLinks(group: .thisPhone) } header: { Text("This phone") }
+    }
+}
+
+/// The rows of those pages: on Advanced by what they are, or, with several
+/// assistants, on the top level by whose they are.
+struct SettingsLinks: View {
+    enum Group { case tools, contextAndCost, thisPhone, assistant, computer, phone }
     @Environment(AppStore.self) private var store
+    let group: Group
 
     var body: some View {
-        let assistant = store.current
-        Section {
-            SettingsRow(page: .web, title: "Web", symbol: "globe", value: freeSearch.map { $0 ? L("Free search") : L("Your keys") } ?? "")
-            SettingsRow(page: .helpers, title: "Helpers", symbol: "person.2", value: helpers.map { $0 ? L("On") : L("Off") } ?? "")
-            SettingsRow(page: .voice, title: "Voice notes", symbol: "waveform", value: voiceLocal.map { $0 ? L("On your computer") : "OpenAI" } ?? "")
-        } header: { Text("Tools") }
+        switch group {
+        case .tools: web; helpers; voice
+        case .contextAndCost: context; spending
+        case .thisPhone: notifications; connection
+        case .assistant: context; spending; helpers
+        case .computer:
+            web; voice
+            SettingsRow(page: .updates, title: "Updates", symbol: "arrow.down.circle", value: "")
+            connection
+        case .phone: notifications
+        }
+    }
 
-        Section {
-            SettingsRow(page: .memory, title: "Context", symbol: "square.stack.3d.up",
-                        value: known && store.status.memoryMeasured ? String(format: L("%d%% used"), Int(store.status.memoryFraction * 100)) : "")
-            SettingsRow(page: .spending, title: "Spending", symbol: "creditcard",
-                        value: store.isRemote ? "" : String(format: L("%@ today"), store.status.spendToday.formatted(.currency(code: "USD"))))
-        } header: { Text("Context and cost") }
-
-        Section {
-            SettingsRow(page: .notifications, title: "Notifications", symbol: "bell",
-                        value: store.isRemote ? "" : (store.settings.notifications ? L("On") : L("Off")))
-            SettingsRow(page: .connection, title: "Connection", symbol: "link", value: assistant?.computer ?? "")
-        } header: { Text("This phone") }
+    private var web: some View {
+        SettingsRow(page: .web, title: "Web", symbol: "globe", value: freeSearch.map { $0 ? L("Free search") : L("Your keys") } ?? "")
+    }
+    private var helpers: some View {
+        SettingsRow(page: .helpers, title: "Helpers", symbol: "person.2", value: usesHelpers.map { $0 ? L("On") : L("Off") } ?? "")
+    }
+    private var voice: some View {
+        SettingsRow(page: .voice, title: "Voice notes", symbol: "waveform", value: voiceLocal.map { $0 ? L("On your computer") : "OpenAI" } ?? "")
+    }
+    private var context: some View {
+        SettingsRow(page: .memory, title: "Context", symbol: "square.stack.3d.up",
+                    value: known && store.status.memoryMeasured ? String(format: L("%d%% used"), Int(store.status.memoryFraction * 100)) : "")
+    }
+    private var spending: some View {
+        SettingsRow(page: .spending, title: "Spending", symbol: "creditcard",
+                    value: store.isRemote ? "" : String(format: L("%@ today"), store.status.spendToday.formatted(.currency(code: "USD"))))
+    }
+    private var notifications: some View {
+        SettingsRow(page: .notifications, title: "Notifications", symbol: "bell",
+                    value: store.isRemote ? "" : (store.settings.notifications ? L("On") : L("Off")))
+    }
+    private var connection: some View {
+        SettingsRow(page: .connection, title: "Connection", symbol: "link", value: store.computerName)
     }
 
     /// Values of the real link layer are shown only once the computer said them.
@@ -270,9 +578,55 @@ struct AdvancedLinks: View {
     /// (Round 1, R3) each value as the computer's document said it (nil: it
     /// did not); the sample data's on sample data.
     private var freeSearch: Bool? { store.isRemote ? store.remote?.settings?.freeSearch : store.settings.freeSearch }
-    private var helpers: Bool? { store.isRemote ? store.remote?.settings?.helpers : store.settings.helpers }
+    private var usesHelpers: Bool? { store.isRemote ? store.remote?.settings?.helpers : store.settings.helpers }
     private var voiceLocal: Bool? {
         store.isRemote ? store.remote?.settings?.voice.map { $0 != "openai" } : store.settings.transcription == .onComputer
+    }
+}
+
+/// How Settings is laid out in this visit, for its pages.
+struct SettingsLayout: Equatable {
+    var several = false
+    var reach: SettingsReach?
+}
+
+private struct SettingsLayoutKey: EnvironmentKey {
+    static let defaultValue = SettingsLayout()
+}
+
+extension EnvironmentValues {
+    var settingsLayout: SettingsLayout {
+        get { self[SettingsLayoutKey.self] }
+        set { self[SettingsLayoutKey.self] = newValue }
+    }
+}
+
+/// Said above a setting of the computer, before it is changed.
+struct ReachNote: View {
+    @Environment(\.settingsLayout) private var layout
+    /// Other words than the usual ones (ChatGPT's account, update notices).
+    var words: (SettingsReach) -> String = { $0.words }
+
+    var body: some View {
+        if let reach = layout.reach {
+            Section {
+                Label(words(reach), systemImage: "desktopcomputer").font(.footnote).foregroundStyle(Palette.inkSoft)
+                    .accessibilityIdentifier("settings.reach")
+            }
+        }
+    }
+}
+
+/// The web researcher is the assistant's own, on a page of the computer's.
+struct ResearcherFooter: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("A helper for longer research. It keeps what it found, so follow-up questions are faster.")
+            if layout.reach != nil { Text(String(format: L("Only for %@."), store.current?.name ?? "")) }
+        }
     }
 }
 
@@ -317,6 +671,7 @@ struct WebSettings: View {
     var body: some View {
         @Bindable var store = store
         List {
+            ReachNote()
             Section {
                 ChoiceRow(title: L("Free search"), note: L("No key needed. Searches may be kept by the search service."),
                           selected: store.settings.freeSearch) { store.settings.freeSearch = true }
@@ -333,9 +688,7 @@ struct WebSettings: View {
 
             Section {
                 Toggle("Web researcher", isOn: $store.settings.webResearcher)
-            } footer: {
-                Text("A helper for longer research. It keeps what it found, so follow-up questions are faster.")
-            }
+            } footer: { ResearcherFooter() }
         }
         .navigationTitle("Web")
     }
@@ -489,6 +842,7 @@ struct VoiceSettings: View {
 
     var body: some View {
         List {
+            ReachNote()
             Section {
                 ChoiceRow(title: L("On your computer"), note: L("Private and free. A little slower."),
                           selected: store.settings.transcription == .onComputer) { store.settings.transcription = .onComputer }
@@ -506,6 +860,7 @@ struct VoiceSettings: View {
 
 struct NotificationSettings: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
 
     var body: some View {
         @Bindable var store = store
@@ -517,13 +872,51 @@ struct NotificationSettings: View {
             } footer: {
                 Text("Messages are decrypted on this phone. Apple and our notification service only see that something arrived, never what it says.")
             }
+            if !layout.several { UpdateNoticeSection() }
+        }
+        .navigationTitle("Notifications")
+    }
+}
+
+/// "Tell me about updates" is the computer's: with several assistants it is a
+/// page of its own, and only the first assistant can change it.
+struct UpdateNoticeSection: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
+
+    var body: some View {
+        @Bindable var store = store
+        if !store.isRemote || store.remote?.loaded == true {
             Section {
-                Toggle("Tell me about updates", isOn: $store.settings.updateNotices)
+                if case .only(_, let first, _, _)? = layout.reach {
+                    Text(String(format: L("To change this, open the settings of %@."), first)).foregroundStyle(Palette.inkSoft)
+                        .accessibilityIdentifier("updates.first")
+                } else if store.isRemote {
+                    RemoteToggle(title: "Tell me about updates", family: "/upgradecheck", value: store.remote?.settings?.updateCheck,
+                                 command: { .updateCheck($0) }) { if case .updateCheck(let on) = $0 { return on } else { return nil } }
+                } else {
+                    Toggle("Tell me about updates", isOn: $store.settings.updateNotices)
+                }
             } footer: {
                 Text("One message when a new Briglia version is available. Nothing installs on its own.")
             }
         }
-        .navigationTitle("Notifications")
+        if let press = store.remote?.latest(command: "/upgradecheck") { Section { PressNote(press: press) } }
+    }
+}
+
+struct UpdateNoticeSettings: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
+
+    var body: some View {
+        List {
+            if store.isRemote { RemoteReadingRow() }
+            if case .all? = layout.reach { ReachNote(words: { $0.everyone }) }
+            UpdateNoticeSection()
+        }
+        .navigationTitle("Updates")
+        .readsRemote(store)
     }
 }
 
@@ -534,6 +927,7 @@ struct NotificationSettings: View {
 /// phone" and "Delete this chat" moved to Assistants, unchanged.
 struct ConnectionSettings: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
 
     var body: some View {
         @Bindable var store = store
@@ -554,7 +948,16 @@ struct ConnectionSettings: View {
             }
             }
 
-            if store.isRemote { RemotePhonesSection() }
+            // Removing a phone removes it from all the computer's assistants:
+            // only the first assistant's page lists them.
+            if case .only(_, let first, _, _)? = layout.reach {
+                Section {
+                    Text(String(format: L("To see or remove connected phones, open the settings of %@."), first))
+                        .foregroundStyle(Palette.inkSoft).accessibilityIdentifier("connection.phones.first")
+                } header: { Text("Phones") }
+            } else if store.isRemote {
+                RemotePhonesSection()
+            }
 
             Section {
                 ForEach(store.relays) { relay in
@@ -614,7 +1017,7 @@ struct KeptChatSettings: View {
         List {
             Section {
                 HStack(spacing: 14) {
-                    Avatar(accent: assistant?.accent ?? .chestnut, size: 54)
+                    AssistantPortrait(portrait: assistant?.portrait, accent: assistant?.accent ?? .chestnut, size: 54, kept: true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(assistant?.name ?? "").font(.display(.title3)).foregroundStyle(Palette.ink)
                         Text("No longer connected").font(.footnote).foregroundStyle(Palette.inkSoft)
@@ -622,7 +1025,7 @@ struct KeptChatSettings: View {
                 }
                 .padding(.vertical, 4)
             } footer: {
-                Text("To use it again, scan a new code on your computer.")
+                Text("If it's still on your computer, scan a new code there to connect it again.")
             }
             DeleteChatSection(confirm: $confirmDelete)
         }
@@ -662,12 +1065,13 @@ extension AppStore {
 
 struct AdvancedSettings: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
 
     var body: some View {
         @Bindable var store = store
         List {
             // (Settings layout) the pages that were on the top level.
-            AdvancedLinks()
+            if !layout.several { AdvancedLinks() }
 
             Section {
                 LabeledContent("Your name") {
@@ -697,13 +1101,21 @@ struct AdvancedSettings: View {
 // MARK: - About
 
 struct AboutSettings: View {
+    private static let version: String = {
+        let info = Bundle.main.infoDictionary
+        return String(format: L("Version %1$@ (%2$@)"), info?["CFBundleShortVersionString"] as? String ?? "",
+                      info?["CFBundleVersion"] as? String ?? "")
+    }()
+    private static let privacy = Bundle.main.preferredLocalizations.first?.hasPrefix("it") == true
+        ? URL(string: "https://briglia.dev/privacy/it")! : URL(string: "https://briglia.dev/privacy")!
+
     var body: some View {
         List {
             Section {
                 VStack(spacing: 10) {
                     Image("MascotFull").resizable().scaledToFit().frame(height: 120)
                     Text("Briglia").font(.display(.title2)).foregroundStyle(Palette.ink)
-                    Text("Version 0.1.0 (1)").font(.footnote).foregroundStyle(Palette.inkSoft)
+                    Text(verbatim: Self.version).font(.footnote).foregroundStyle(Palette.inkSoft)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
@@ -711,9 +1123,10 @@ struct AboutSettings: View {
             }
             Section {
                 LabeledContent("Made by", value: "Perma Evidence SA")
-                Button("Privacy") { }
-                Button("Licences") { }
-                Button("briglia.dev") { }
+                Link("Privacy", destination: Self.privacy)
+                NavigationLink("Licences", value: SettingsPage.licences)
+                    .accessibilityIdentifier("about.licences")
+                Link("briglia.dev", destination: URL(string: "https://briglia.dev")!)
             } footer: {
                 Text("This app talks only to your own Briglia. No account, no tracking.")
             }
@@ -724,9 +1137,9 @@ struct AboutSettings: View {
 
 // MARK: - Assistants
 
-/// The assistants this phone keeps, and their pairings: switch to one, pair
-/// another, and, for the assistant on the screen (the one with the
-/// checkmark), "Forget … on this phone" and "Delete this chat".
+/// The assistants this phone keeps, by computer as in the chat's list: open
+/// the chat of one, connect a computer, and, for the assistant on the screen
+/// (the one with the checkmark), "Forget … on this phone" and "Delete this chat".
 /// (Settings layout, 2026-11-30, the owner's request) those two moved here
 /// from Connection unchanged: the same rows (and identifiers), the same
 /// conditions, the same questions with their Cancel, the same answers (a
@@ -739,71 +1152,64 @@ struct AssistantsSettings: View {
     /// it is closed when that assistant is no longer the one on the screen.
     @State private var confirmForget: AssistantTarget?
     @State private var confirmDelete: AssistantTarget?
+    let presentation: ChatPresentation
+    let page: ChatPresentation.Page
+    let canEdit: () -> Bool
     var onAdd: () -> Void
     var onForget: () -> Void
 
     var body: some View {
         let assistant = store.current
-        let canPairAnother = !(store.isLive && store.hasConnection)
+        let canConnect = store.canOpenScanner
+        let panel = store.assistantPanel
+        let several = panel.sections.reduce(0) { $0 + $1.rows.count } > 1
         List {
-            Section {
-                ForEach(store.assistants) { assistant in
-                    Button { store.select(assistant) } label: {
-                        HStack(spacing: 12) {
-                            Avatar(accent: assistant.accent, size: 40)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(assistant.name).foregroundStyle(Palette.ink)
-                                if assistant.state.isDisconnected {
-                                    Text("No longer connected").font(.footnote).foregroundStyle(Palette.inkSoft)
-                                } else if !assistant.computer.isEmpty {
-                                    Text(String(format: L("On %@ · Briglia %@"), assistant.computer, assistant.version))
-                                        .font(.footnote).foregroundStyle(Palette.inkSoft)
-                                }
-                            }
-                            Spacer()
-                            if assistant.id == store.currentID {
-                                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Palette.chestnut)
-                            }
+            ForEach(panel.sections) { section in
+                Section {
+                    ForEach(section.rows) { line($0) }
+                } header: {
+                    if section.id == .disconnected { Text("assistants.kept") }
+                    else if several, !section.name.isEmpty { Text(verbatim: section.name).textCase(nil) }
+                }
+            }
+            if canConnect || !panel.canForgetCurrent {
+                Section {
+                    // The same step as in the list of assistants of the chat.
+                    if canConnect {
+                        Button(action: onAdd) { Label("Connect a computer", systemImage: "qrcode.viewfinder") }
+                            .accessibilityIdentifier("assistants.pair")
+                    }
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if canConnect {
+                            Text("To add a computer, scan the code it shows.")
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                // On the real link layer the phone is connected to one
-                // assistant at a time for now: another one is added after
-                // the first was forgotten.
-                if canPairAnother {
-                    Button(action: onAdd) { Label("Pair another assistant", systemImage: "qrcode.viewfinder") }
-                        .accessibilityIdentifier("assistants.pair")
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if canPairAnother {
-                        Text("Each assistant is paired on its own, with the code its computer shows. They don't see each other's chats.")
-                    } else {
-                        Text("This phone is connected to one assistant at a time for now. To pair another one, forget this one first.")
-                    }
-                    if store.assistants.count > 1 {
-                        Text("Tap an assistant to switch to it. The rows below are for the one with the checkmark.")
+                        if !panel.canForgetCurrent {
+                            Text(String(format: L("To disconnect this iPhone from a computer, tap “%@” in Settings."), L("disconnect.remove")))
+                        }
                     }
                 }
             }
 
-            Section {
-                Button(role: .destructive) { confirmForget = store.target } label: {
-                    Text(String(format: L("Forget %@ on this phone"), assistant?.name ?? ""))
-                }
-                .accessibilityIdentifier("connection.forget")
-            } header: {
-                Text(assistant?.name ?? "")
-            } footer: {
-                // What "forget" does to the chat is one decision, taken in
-                // one place (`Retention.forgetErasesChat`); these words
-                // follow it, in the sample data as on the real link layer.
-                if !Retention.forgetErasesChat {
-                    Text(String(format: L("Disconnects this phone from %@. The chat stays on this phone until you delete it. Your assistant and its memory stay on your computer."), assistant?.name ?? ""))
-                } else {
-                    Text("Removes the pairing and this phone's copy of the chat. Your assistant and its memory stay on your computer.")
+            // One of several on a computer can't be forgotten alone: a new
+            // scan of that computer could not bring it back.
+            if panel.canForgetCurrent {
+                Section {
+                    Button(role: .destructive) { confirmForget = store.target } label: {
+                        Text(String(format: L("Forget %@ on this phone"), assistant?.name ?? ""))
+                    }
+                    .accessibilityIdentifier("connection.forget")
+                } header: {
+                    Text(assistant?.name ?? "")
+                } footer: {
+                    // What "forget" does to the chat is one decision, taken in
+                    // one place (`Retention.forgetErasesChat`); these words
+                    // follow it, in the sample data as on the real link layer.
+                    if !Retention.forgetErasesChat {
+                        Text(String(format: L("Disconnects this phone from %@. The chat stays on this phone until you delete it. Your assistant and its memory stay on your computer."), assistant?.name ?? ""))
+                    } else {
+                        Text("Removes the pairing and this phone's copy of the chat. Your assistant and its memory stay on your computer.")
+                    }
                 }
             }
 
@@ -821,6 +1227,48 @@ struct AssistantsSettings: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("Messages that are still being sent will still reach your computer.")
+        }
+    }
+
+    @ViewBuilder private func line(_ row: AssistantPanel.Row) -> some View {
+        // One without a chat on this phone opens its settings page instead.
+        let member = row.target == nil ? row.member : nil
+        let action = member.flatMap { presentation.assistantAction($0, from: page, in: store) }
+        let obstacle = member.flatMap { presentation.assistantObstacle($0, from: page, in: store) }
+        // Stays while its settings page is open over this list.
+        let edits = member.flatMap { AssistantSettingsScope($0, from: page.origin, in: store) } != nil
+        let content = HStack(spacing: 12) {
+            AssistantPortrait(portrait: row.portrait, accent: row.accent, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: row.name).foregroundStyle(Palette.ink)
+                if row.target == nil, row.state == .ready || row.state == .working {
+                    Text("Chat not connected yet").font(.footnote).foregroundStyle(Palette.inkSoft)
+                } else if row.state != .disconnected {
+                    AssistantStateLabel(state: row.state)
+                }
+                if let obstacle { Text(verbatim: obstacle.text).font(.footnote).foregroundStyle(Palette.inkSoft) }
+            }
+            Spacer()
+            if edits { Text("manage.edit").font(.subheadline).foregroundStyle(Palette.chestnut) }
+            if row.selected {
+                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Palette.chestnut)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        if row.target != nil {
+            Button { store.selectChat(store.assistantPanel.selection(for: row)) } label: { content }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(row.selected ? .isSelected : [])
+        } else if let action {
+            Button {
+                guard canEdit() else { return }
+                presentation.editAssistant(action, from: page, in: store) { AssistantSettingsFlow(store: $0) }
+            } label: { content }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("assistants.edit")
+        } else {
+            content.accessibilityElement(children: .combine)
         }
     }
 }

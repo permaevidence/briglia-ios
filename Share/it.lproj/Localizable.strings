@@ -4,6 +4,8 @@
 "Done" = "Fine";
 "Briglia is not connected to a computer yet. Open Briglia and connect it first." = "Briglia non è ancora collegato a un computer. Apri Briglia e collegalo prima.";
 "Add to which assistant?" = "A quale assistente aggiungerlo?";
+"Separate connection" = "Collegamento separato";
+"The chat list is unavailable or has changed. Open Briglia, then share again." = "L'elenco delle chat non è disponibile o è cambiato. Apri Briglia, poi riprova a condividere.";
 "Adding…" = "Aggiunta in corso…";
 "Added to Briglia — open Briglia to send." = "Aggiunto a Briglia: apri Briglia per inviarlo.";
 "Only 10 files can go in one message: the rest was not added." = "In un messaggio possono andare al massimo 10 file: il resto non è stato aggiunto.";

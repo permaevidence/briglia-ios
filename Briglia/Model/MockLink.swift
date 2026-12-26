@@ -57,13 +57,27 @@ final class MockLink: AssistantLink {
         }
         if d.integer(forKey: "demoLongHistory") > 0, scenario != .empty {
             var long: [ChatMessage] = []
-            for _ in 0..<d.integer(forKey: "demoLongHistory") { long += SampleData.conversation(finished: true) }
+            let copies = d.integer(forKey: "demoLongHistory")
+            for copy in 0..<copies {
+                var earlier = SampleData.conversation(finished: true)
+                // Each one a day before the next, or all of today.
+                if d.bool(forKey: "demoDays") {
+                    for i in earlier.indices { earlier[i].date -= Double(copies - copy) * 86_400 }
+                }
+                long += earlier
+            }
             thread = long + thread
         }
         // Distinct, cheap accessibility labels for the window tests. Keep
         // the usual mixed-media history for the investigation and screenshots.
         if d.bool(forKey: "demoNumberedRows") {
-            thread = thread.indices.map { ChatMessage(.assistant, at: now, "History row \($0)") }
+            // With days, 25 rows each, counted from the newest: the first of
+            // the 60 shown is in the middle of one.
+            let count = thread.count, days = d.bool(forKey: "demoDays")
+            thread = thread.indices.map {
+                let back = days ? Double((count - 1 - $0) / 25) * 86_400 : 0
+                return ChatMessage(.assistant, at: now.addingTimeInterval(-back), "History row \($0)")
+            }
             let first = thread.count - ChatWindow.initial
             if first > 0, d.bool(forKey: "demoDelayedPortrait") {
                 // The last message of the first page loaded above the reader.
@@ -106,6 +120,12 @@ final class MockLink: AssistantLink {
         }
         #endif
         assistants = [bree, SampleData.health]
+        #if DEBUG
+        // How many assistants the computer has, for the screens that differ.
+        if d.integer(forKey: "demoAssistants") > 0 {
+            assistants = Array((assistants + SampleData.more).prefix(d.integer(forKey: "demoAssistants")))
+        }
+        #endif
         threads[bree.id] = thread
         threads[SampleData.health.id] = SampleData.healthConversation
         settingsByID[bree.id] = AssistantSettings()
@@ -230,11 +250,20 @@ final class MockLink: AssistantLink {
         composers[id]?.text = ""
         composers[id]?.files = []
         composers[id]?.fullQuality = false
+        if holdsFilesForTesting {
+            leavingForTesting.formUnion(state.files.map(\.id))
+            return
+        }
+        for file in state.files { ShareIntake.release(file.id, root: SharedStaging.root()) }
         let attachments = files.map { file in
             Attachment(kind: .document(name: file.name, detail: ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)))
         }
         send(Draft(text: text, attachments: attachments), to: id)
     }
+    /// A test's host that has not answered for the files sent.
+    var holdsFilesForTesting = false
+    var leavingForTesting: Set<UUID> = []
+    func filesLeaving(for id: String) -> Set<UUID> { leavingForTesting }
     func attach(_ file: PickedFile, for id: String) {
         guard composer(for: id).files.count < PickedFile.maximumCount else { return }
         composers[id, default: ComposerState()].files.append(ComposerFile(picked: file))
@@ -438,9 +467,15 @@ final class MockLink: AssistantLink {
 }
 
 #if DEBUG
-private extension MockLink {
-    func showUpdate(_ state: String) {
-        let id = sampleIntent.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+extension MockLink {
+    private func showUpdate(_ state: String) {
+        sampleRemote = Self.update(state, sampleIntent)
+        onChange?()
+    }
+
+    /// What a computer reports of an update in this state.
+    static func update(_ state: String, _ sample: UUID) -> RemoteView {
+        let id = sample.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let offer = state.hasPrefix("offer-")
         let kind: UpdateBlock.Kind = state == "offer-none" ? .none : state == "offer-legacy" ? .legacyHost : .managed
         let check: UpdateBlock.Check = state == "checks-off" ? .off : state == "check-failed" ? .failed : .ok
@@ -454,10 +489,10 @@ private extension MockLink {
                                 canUpdate: offer, canCancel: false)
         var intent = UpdateBlock.Intent(id: id, steps: [])
         switch state {
-        case "waiting", "checking", "installing", "waiting-host":
+        case "waiting", "accepted", "checking", "installing", "waiting-host":
             let host = state == "waiting-host"
             intent.steps = [.init(kind: host ? .app : .cli, state: host ? "waiting" : state, stepGen: 1)]
-            if state == "waiting" { intent.waitingFor = .free }
+            if state == "waiting" || state == "accepted" { intent.waitingFor = .free }
             if host { intent.waitingFor = .host }
             block.active = intent
             block.canCancel = state != "installing"
@@ -493,11 +528,10 @@ private extension MockLink {
         remote.update = "Briglia 0.2.85 is available. Send /upgrade to install."
         remote.status = RemoteState.Status(version: remote.version, update: remote.update,
                                            updates: state == "absent" ? nil : block)
-        sampleRemote = remote
-        onChange?()
+        return remote
     }
 
-    func simulate(_ command: PhoneCommand) -> UUID? {
+    private func simulate(_ command: PhoneCommand) -> UUID? {
         guard command.line != nil else { return nil }
         let tag = UUID()
         switch command {

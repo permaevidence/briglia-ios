@@ -66,14 +66,74 @@ final class ScrollWindowTests: XCTestCase {
     }
 
     func testAutomaticEarlierKeepsTheSameFrameAndLoadsAgainToStart() throws {
+        try checkBothPages(working: false, first: "15")
+    }
+
+    /// The dot of the bar above the composer pulses all the while.
+    func testAutomaticEarlierWhileWorkingKeepsTheSameFrame() throws {
+        try checkBothPages(working: true, first: "14")
+    }
+
+    /// Something over the chat is animated all the while.
+    func testAutomaticEarlierUnderAnAnimationKeepsTheSameFrame() throws {
+        try checkBothPages(working: false, first: "15", extra: ["-demoAnimation", "YES"])
+    }
+
+    /// The rows are more than twice as high: one above the reader instead
+    /// of three, and more swipes.
+    func testAutomaticEarlierWithTheLargestTextKeepsTheSameFrame() throws {
+        try checkBothPages(working: false, first: "15", row: 76, swipes: 20, toStart: 8, extra: [
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+    }
+
+    /// The page arrives under a finger that keeps moving: the rows follow the
+    /// finger and nothing else.
+    func testAutomaticEarlierUnderASlowFingerFollowsOnlyTheFinger() throws {
+        launch(["-scrollTo", "86"])
+        waitFor { self.sample()["row"] != nil }
+        let before = sample()
+        XCTAssertEqual(before["first"], "75", "the page was loaded before the finger came")
+        // Not at the edge of the screen: a slow finger doesn't move the chat
+        // from there.
+        let speed = 40.0
+        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 240)),
+                   withVelocity: XCUIGestureVelocity(CGFloat(speed)), thenHoldForDuration: 0.5)
+        let fields = sample()
+        XCTAssertEqual(fields["first"], "15", "no page under the finger. Before \(before), after \(fields)")
+        XCTAssertEqual(fields["direct"], "true")
+        // Laying out the page takes about a tenth of a second. The first
+        // frame after it can be older than the finger's last movement, but
+        // the row is never outside the finger's way.
+        let first = try number("firstShift", fields)
+        XCTAssertGreaterThanOrEqual(first, -2, "\(fields)")
+        XCTAssertLessThanOrEqual(first, try speed * number("firstShiftTime", fields) + 2, "\(fields)")
+        // A quarter of a second later the row is just where the finger is:
+        // what it did meanwhile is not lost.
+        XCTAssertEqual(try number("laterShift", fields), try speed * number("laterShiftTime", fields), accuracy: 2, "\(fields)")
+        // The rest of the way, and not a page more.
+        XCTAssertGreaterThan(try number("drift", fields), 5)
+        XCTAssertLessThan(try number("drift", fields), 240)
+    }
+
+    /// If the chat's scroll view isn't found, SwiftUI's own scroll loads the
+    /// page. The other tests notice it (`direct`).
+    func testEarlierWithoutTheScrollViewKeepsAReaderAtRest() throws {
+        guard #available(iOS 18.0, *) else { throw XCTSkip("Before iOS 18 there is no other way") }
+        launch(["-scrollTo", "78", "-demoNoScrollView", "YES"])
+        try checkAutomaticLoad(direct: false)
+    }
+
+    private func checkBothPages(working: Bool, first: String, row: Int = 78, swipes: Int = 8, toStart: Int = 3,
+                                extra: [String] = []) throws {
         // Land inside the threshold with no residual drag. The window can
         // expand before the first display tick. Wait for that sample.
         // The probe retains the worst drift between XCTest polls.
-        launch(["-scrollTo", "78"])
+        launch(["-scrollTo", "\(row)"] + extra, working: working)
         var loaded: [String: String] = [:]
-        waitFor {
+        waitFor(message: "The first page did not load by itself. Last probe \(loaded)") {
             loaded = self.sample()
-            return loaded["first"] == "15" && loaded["firstShift"] != nil
+            return loaded["first"] == first && loaded["firstShift"] != nil
         }
         let id = try XCTUnwrap(loaded["loadedRow"])
         let y = try number("beforeY", loaded)
@@ -85,12 +145,12 @@ final class ScrollWindowTests: XCTestCase {
             XCTAssertEqual(fields["row"], id)
             XCTAssertLessThanOrEqual(try number("drift", fields), 2)
             XCTAssertEqual(try number("afterY", fields), y, accuracy: 2)
-            XCTAssertEqual(Double(app.staticTexts["History row 78"].frame.minY), y, accuracy: 2)
+            XCTAssertEqual(Double(app.staticTexts["History row \(row)"].frame.minY), y, accuracy: 2)
         }
 
         // Cross the next threshold under momentum, not via a second route.
         var second = loaded
-        for _ in 0..<8 {
+        for _ in 0..<swipes {
             if second["first"] != "0" { app.swipeDown(velocity: .fast) }
             Thread.sleep(forTimeInterval: 0.65)
             second = sample()
@@ -101,7 +161,11 @@ final class ScrollWindowTests: XCTestCase {
         // A moving finger or deceleration can advance the row between
         // frames. It must not leap by the height of the inserted page.
         XCTAssertLessThan(abs(try number("firstShift", second)), try number("container", second))
-        for _ in 0..<3 {
+        XCTAssertEqual(second["direct"], "true", "the chat's scroll view was not found")
+        // The swipe goes on after the page has arrived.
+        Thread.sleep(forTimeInterval: 0.65)
+        XCTAssertGreaterThan(try number("drift", sample()), 100)
+        for _ in 0..<toStart {
             if app.staticTexts["History row 0"].isHittable { break }
             app.swipeDown()
             Thread.sleep(forTimeInterval: 0.65)
@@ -111,9 +175,10 @@ final class ScrollWindowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["History row 0"].isHittable)
     }
 
-    private func checkAutomaticLoad() throws {
+    private func checkAutomaticLoad(direct: Bool = true) throws {
         waitFor { self.sample()["firstShift"] != nil }
         let fields = sample()
+        XCTAssertEqual(fields["direct"], "\(direct)")
         let y = try number("beforeY", fields)
         XCTAssertEqual(fields["first"], "15")
         XCTAssertEqual(fields["row"], try XCTUnwrap(fields["loadedRow"]))

@@ -71,12 +71,13 @@ struct UpdatePanel: View {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(card.bannerHeadline).font(.footnote.weight(.medium)).foregroundStyle(Palette.ink)
-                        .lineLimit(2).minimumScaleFactor(0.85)
                     if !card.refusalOnly, let note = card.bannerNote {
                         Text(note).font(.caption).foregroundStyle(Palette.inkSoft)
                     }
                 }
                 .multilineTextAlignment(.leading)
+                // As many lines as the sentence needs, also with a long name.
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
@@ -98,6 +99,9 @@ struct UpdatePanel: View {
             }
         }
         .buttonStyle(.plain)
+        // A bar, like the title bars of iOS: beyond this its text would take
+        // the chat's place on a small iPhone. A tap opens Status, in full size.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .padding(.leading, 18)
         .padding(.trailing, card.closeKey == nil ? 18 : 6)
         .padding(.vertical, 3)

@@ -45,4 +45,43 @@ final class ProviderMappingTests: XCTestCase {
         XCTAssertNotNil(RemoteMapping.view(report).presses.first?.reply)
         XCTAssertEqual(RemoteMapping.outcome(.noAnswer), .noAnswer)
     }
+
+    /// ChatGPT as the computer does it: one account, each assistant its own
+    /// choice; the login in use cannot be signed out; another account is
+    /// chosen on the computer.
+    func testChatGPTsWordsSayWhatTheComputerDoes() {
+        let work = SettingsReach.only(name: "Work", first: "Bree", count: 4, computer: "Mac mini")
+        let sharing = RemoteMapping.chatGPTSharing(work, assistant: "Work")
+        XCTAssertTrue(sharing.contains("Mac mini") && sharing.contains("changes only Work"), sharing)
+
+        func login(_ route: String, _ state: String, selected: Bool) -> RemoteState.Login {
+            RemoteState.Login(route: route, client: "c1", generation: 3, login: state, selected: selected, plan: nil)
+        }
+        XCTAssertTrue(RemoteMapping.mustSwitchBeforeSigningOut(login("official", "signed_in", selected: true)))
+        XCTAssertTrue(RemoteMapping.mustSwitchBeforeSigningOut(login("computer", "signed_in", selected: true)))
+        XCTAssertFalse(RemoteMapping.mustSwitchBeforeSigningOut(login("official", "signed_in", selected: false)))
+        XCTAssertFalse(RemoteMapping.mustSwitchBeforeSigningOut(login("official", "sign_in_required", selected: true)))
+
+        // Signing out switches nobody to another provider; removing one does.
+        let logout = ProviderAsk.Kind.signIn(action: "logout", attempt: nil, login: ProviderAsk.Login(client: "c1", generation: 3))
+        let removal = RemoteMapping.removalConsequence(.remove(provider: "openrouter", server: nil, revision: "r"), reach: work)
+        XCTAssertTrue(removal.contains("switches to another one"))
+        for kind in [logout, .computerLogin(action: "logout", generation: 3)] {
+            XCTAssertTrue(RemoteMapping.removalConsequence(kind, reach: work).contains("Assistants that use it stop answering"))
+            XCTAssertFalse(RemoteMapping.removalConsequence(kind, reach: nil).contains("switches"))
+        }
+
+        XCTAssertFalse(RemoteMapping.hasSavedChatGPTAccount([login("computer", "signed_in", selected: false)]))
+        XCTAssertTrue(RemoteMapping.hasSavedChatGPTAccount([login("official", "signed_out", selected: false)]))
+        func failure(_ action: String, _ code: String, saved: Bool = true) -> String? {
+            RemoteMapping.signInFailure(.provider(ProviderAsk(kind: .signIn(action: action, attempt: nil, login: nil))), code: code, accountSaved: saved)
+        }
+        for code in ["refused", "error"] {
+            XCTAssertTrue(failure("start", code)?.contains("could not be started") == true)
+            XCTAssertTrue(failure("finish", code)?.contains("a different ChatGPT account") == true)
+            XCTAssertNil(failure("finish", code, saved: false))
+            XCTAssertNil(failure("logout", code), "a sign-out speaks of a sign-in")
+        }
+        XCTAssertNil(failure("finish", "expired"), "a named reason lost its own words")
+    }
 }

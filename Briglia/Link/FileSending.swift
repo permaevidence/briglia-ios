@@ -6,8 +6,9 @@ import Foundation
 // hosts that accept it (each upload authorized by a key made for it alone,
 // recorded before the upload so the upload can be deleted later), or sent
 // through the relays when no host takes it and it is at most 256 KB, or
-// refused with words. The computer fetches it, checks it and keeps it before
-// it answers; the uploads are deleted once it has (or after 72 hours).
+// refused with words (a larger file can't wait for a connection). The
+// computer fetches it, checks it and keeps it before it answers; the uploads
+// are deleted once it has (or after 72 hours).
 
 /// One file the user chose to send.
 struct OutgoingFile: Sendable, Equatable {
@@ -257,6 +258,9 @@ enum FileUpload {
         case inline
         /// No host took it, and it is too large for the relays.
         case refused
+        /// Too large for the relays, and not every host could be asked: the
+        /// connection dropped, or a host didn't answer.
+        case unreached
     }
 
     /// Uploads to the first two hosts that accept it, recording each upload
@@ -266,6 +270,7 @@ enum FileUpload {
         now: @Sendable () -> Int64
     ) async -> Way {
         var accepted: [String] = []
+        var unasked = false, tooLarge = false
         for host in hosts where accepted.count < 2 {
             var entropy = SystemEntropy()
             let keyBytes = entropy.nextBytes(32)
@@ -275,6 +280,7 @@ enum FileUpload {
             do {
                 try ledger.add(UploadRecord(itemID: itemID, sha256: sealed.storedSHA256, host: host, keyHex: LinkHex.encode(keyBytes), at: now()))
             } catch {
+                unasked = true
                 continue
             }
             switch await blossom.upload(sealed.stored, sha256Hex: sealed.storedSHA256, to: host, secret: key, now: now() / 1000) {
@@ -282,6 +288,8 @@ enum FileUpload {
                 try? ledger.markAccepted(sha256: sealed.storedSHA256, host: host)
                 accepted.append(url)
             case .failure(let failure):
+                if failure == .unreachable { unasked = true }
+                if failure == .refused(status: 413) { tooLarge = true }
                 // (Round 2, RR3) only a definite answer settles the record; a
                 // timeout or a lost connection leaves the outcome not known.
                 if failure.isDefinite, var record = try? ledger.records().first(where: { $0.sha256 == sealed.storedSHA256 && $0.host == host }) {
@@ -292,7 +300,8 @@ enum FileUpload {
             }
         }
         if !accepted.isEmpty { return .hosts(accepted) }
-        return sealed.stored.count <= BlossomClient.maximumInlineBytes ? .inline : .refused
+        if sealed.stored.count <= BlossomClient.maximumInlineBytes { return .inline }
+        return unasked && !tooLarge ? .unreached : .refused
     }
 
     /// Deletes the uploads of one stored file. A record goes when its host

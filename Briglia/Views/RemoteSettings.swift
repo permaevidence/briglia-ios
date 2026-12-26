@@ -81,7 +81,7 @@ struct PressNote: View {
     // Ask for it again, and keep the original revision / route expectation.
     private var secretPrompt: String? {
         guard case .provider(let ask) = press.ask, ask.keyed else { return nil }
-        return L(ask.secretIsKey ? "Paste the key" : "Paste the address your browser ended on")
+        return L(ask.secretIsKey ? "Paste the key" : "Paste the browser's address here")
     }
 
     private var needsConfirmation: Bool {
@@ -186,13 +186,33 @@ struct RemoteReadingRow: View {
         }
         if store.remote?.loaded != true {
             Section {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(String(format: L("Reading %@'s settings from your computer…"), store.current?.name ?? ""))
-                        .font(.footnote).foregroundStyle(Palette.inkSoft)
-                }
-                .accessibilityIdentifier("remote.reading")
+                ReadingNote(text: String(format: L("Reading %@'s settings from your computer…"), store.current?.name ?? ""))
             }
+        }
+    }
+}
+
+/// That the computer is being read, or, when no answer can come or none came
+/// for a while, why the page is empty: never a wheel that turns for good.
+struct ReadingNote: View {
+    @Environment(AppStore.self) private var store
+    let text: String
+    @State private var late = false
+
+    var body: some View {
+        let row = store.assistantPanel.current
+        let why = (row?.state == .unreachable ? AssistantObstacle(in: store)?.endedText : nil)
+            ?? row?.state.unread(row?.name ?? "", late: late)
+        HStack(spacing: 10) {
+            if why == nil { ProgressView() }
+            Text(verbatim: why ?? text).font(.footnote).foregroundStyle(Palette.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityIdentifier("remote.reading")
+        .task(id: store.target) {
+            late = false
+            try? await Task.sleep(for: .seconds(20))
+            late = !Task.isCancelled
         }
     }
 }
@@ -451,6 +471,7 @@ struct RemoteWebSettings: View {
         List {
             RemoteReadingRow()
             if remote?.loaded == true {
+                ReachNote()
                 Section {
                     ChoiceRow(title: L("Free search"), note: L("No key needed. Searches may be kept by the search service."),
                               selected: free == true) { store.run(.freeSearch(true)) }
@@ -475,9 +496,7 @@ struct RemoteWebSettings: View {
                     RemoteToggle(title: "Web researcher", family: "/websubagent", value: remote?.settings?.webResearcher, command: { .webResearcher($0) }) {
                         if case .webResearcher(let on) = $0 { return on } else { return nil }
                     }
-                } footer: {
-                    Text("A helper for longer research. It keeps what it found, so follow-up questions are faster.")
-                }
+                } footer: { ResearcherFooter() }
             }
             if let press = remote?.latest({ if case .command(let c) = $0 { return ["/freesearch", "/websearch", "/websubagent"].contains(c.family) } else { return false } }) {
                 Section { PressNote(press: press) }
@@ -665,6 +684,7 @@ struct RemoteVoiceSettings: View {
         List {
             RemoteReadingRow()
             if remote?.loaded == true {
+                ReachNote()
                 Section {
                     ChoiceRow(title: L("On your computer"), note: L("Private and free. A little slower."), selected: local == true) {
                         store.run(.transcribeLocal)
@@ -685,22 +705,16 @@ struct RemoteVoiceSettings: View {
 
 struct RemoteNotificationSettings: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
 
     var body: some View {
         List {
             RemoteReadingRow()
             Section {
-                Text("Notifications on this phone come with a later version of the app.").font(.footnote).foregroundStyle(Palette.inkSoft)
+                Text("You turn notifications on or off in the iPhone's Settings.").font(.footnote).foregroundStyle(Palette.inkSoft)
+                Button("Open iPhone Settings") { SystemSettings.open() }
             }
-            if store.remote?.loaded == true {
-                Section {
-                    RemoteToggle(title: "Tell me about updates", family: "/upgradecheck", value: store.remote?.settings?.updateCheck,
-                                 command: { .updateCheck($0) }) { if case .updateCheck(let on) = $0 { return on } else { return nil } }
-                } footer: {
-                    Text("One message when a new Briglia version is available. Nothing installs on its own.")
-                }
-            }
-            if let press = store.remote?.latest(command: "/upgradecheck") { Section { PressNote(press: press) } }
+            if !layout.several { UpdateNoticeSection() }
         }
         .navigationTitle("Notifications")
         .readsRemote(store)
@@ -711,6 +725,7 @@ struct RemoteNotificationSettings: View {
 
 struct RemoteAdvancedSettings: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
     /// The question is about the assistant it was opened for.
     @State private var confirmRestart: AssistantTarget?
 
@@ -720,7 +735,7 @@ struct RemoteAdvancedSettings: View {
             RemoteReadingRow()
             // (Settings layout) the pages that were on the top level: their
             // own pages read the computer, so they are offered at once.
-            AdvancedLinks()
+            if !layout.several { AdvancedLinks() }
             if remote?.loaded == true {
                 // (Round 2, RR4; the owner's decision) "Your name" is the
                 // computer's: shown, read-only (the CLI's `/setname` only
@@ -767,10 +782,14 @@ struct RemoteAdvancedSettings: View {
 /// The phones paired with the assistant, from the computer's document. This
 /// phone is listed and cannot remove itself here ("Forget" does that); another
 /// phone can be removed, with "Remove and erase" as its own explicit choice.
+/// Removed at the first assistant, it is removed from the computer's others.
 struct RemotePhonesSection: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
     /// The question: the phone, and the assistant it was opened for.
     @State private var removing: (phone: String, target: AssistantTarget)?
+    /// The computer, when it has several assistants.
+    private var computer: String? { if case .all(_, let computer)? = layout.reach { return computer } else { return nil } }
 
     var body: some View {
         if let remote = store.remote, remote.loaded {
@@ -793,19 +812,27 @@ struct RemotePhonesSection: View {
                 }
                 if let press = remote.latest(command: "/unpair") { PressNote(press: press) }
             } header: { Text("Phones") } footer: {
-                Text("Every phone paired with this assistant. A removed phone keeps its chat unless you also erase it.")
+                if let computer {
+                    Text(String(format: L("Every phone connected to %@. Removing one removes it from all the assistants. It keeps its chats unless you also erase them."), computer))
+                } else {
+                    Text("Every phone paired with this assistant. A removed phone keeps its chat unless you also erase it.")
+                }
             }
             .alert(String(format: L("Remove %@?"), removing?.phone ?? ""), isPresented: Binding(
                 get: { removing.map { store.standsInChat($0.target) } ?? false }, set: { if !$0 { removing = nil } })) {
                 Button("Remove", role: .destructive) {
                     if let removing { store.run(.unpair(name: removing.phone, erase: false), for: removing.target) }
                 }
-                Button("Remove and erase its chat", role: .destructive) {
+                Button(L(computer == nil ? "Remove and erase its chat" : "Remove and erase its chats"), role: .destructive) {
                     if let removing { store.run(.unpair(name: removing.phone, erase: true), for: removing.target) }
                 }
                 Button("Cancel", role: .cancel) { }
             } message: {
-                Text("That phone stops receiving messages. With erase, it also deletes its copy of the chat the next time it is online.")
+                if let computer {
+                    Text(String(format: L("That phone can no longer use any assistant on %@. With erase, it also deletes its copy of the chats the next time it is online."), computer))
+                } else {
+                    Text("That phone stops receiving messages. With erase, it also deletes its copy of the chat the next time it is online.")
+                }
             }
         }
     }

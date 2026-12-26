@@ -16,7 +16,8 @@ import Foundation
 ///   chat or none;
 /// - a held text or notice is shown only in that chat, and is dropped as
 ///   soon as the host reports another chat or none (a wipe on the computer,
-///   "forget", a removal, a new pairing, also with the same assistant);
+///   "forget", a removal, a new pairing, also with the same assistant). A
+///   notice also goes when it is no longer so, or was read (`note`);
 /// - a text on its way to the host carries the chat it was typed in, and
 ///   the host refuses it when that is not the chat of the moment it
 ///   arrives: before a row is written, before anything is composed. (The
@@ -70,6 +71,8 @@ final class ChatFront: @unchecked Sendable {
         let kind: Kind
         let text: String
         let at: Date
+        /// The files in the composer that a notice is about (`note`).
+        var files: Set<UUID> = []
     }
 
     /// What is shown under a text the user sent. Each says what is known,
@@ -128,6 +131,11 @@ final class ChatFront: @unchecked Sendable {
     /// queue that it has not taken yet (sealing, storing): something is still to
     /// go, though no report says so yet (`LiveLink`'s extra time behind).
     private(set) var sendsInFlight = 0
+    /// Files handed to the host that it has not answered for yet, by their
+    /// ids in the composer.
+    private(set) var filesLeaving: Set<UUID> = []
+    /// The host answered for these files: stored in the chat (true), or not taken.
+    var onFilesAnswered: (([UUID], Bool) -> Void)?
 
     /// (Build 5, Codex round 3, finding 6) a row of the chat on its way out
     /// that no relay has taken yet: not handed to the link (an upload), or
@@ -140,11 +148,19 @@ final class ChatFront: @unchecked Sendable {
     }
     private var chat = PhoneHost.ChatReport()
     private var held: [Held] = []
+    /// Who waits for the next report of the host.
+    private var updates: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// The chat the host last knew, kept while it does not know (its
     /// storage cannot be read): a text typed in that moment is held for it.
     private var lastKnown: ChatScope?
-    /// What is in the composer, and the chat it was begun in.
-    private var composing: Composing?
+    /// What is in the composer, and the chat it was begun in. A notice about
+    /// files that were in it goes with the last of them.
+    private var composing: Composing? {
+        didSet {
+            let there = composing?.files.map(\.id) ?? []
+            held.removeAll { !$0.files.isEmpty && $0.files.isDisjoint(with: there) }
+        }
+    }
     /// How often the user deleted the chat of an assistant on this phone,
     /// in this run: an answer about a text from before a deletion is void.
     private var cleared: [String: Int] = [:]
@@ -250,6 +266,9 @@ final class ChatFront: @unchecked Sendable {
             snapshot = PhoneHost.Snapshot(indeterminate: true)
         }
         onChange?()
+        let waiting = updates.values
+        updates = [:]
+        for reply in waiting { reply.resume() }
     }
 
     // MARK: Reading
@@ -491,23 +510,34 @@ final class ChatFront: @unchecked Sendable {
     ///
     /// (Build 5) `trailing`: a voice note recorded with the files in the
     /// composer, sent with them and after them (see `finishRecording`). On a
-    /// failure it is not given back (a recording is not a composer's file),
-    /// as a voice note sent alone is not.
+    /// failure it comes back with them, as a voice note kept in the composer.
     func sendFiles(_ files: [OutgoingFile], caption: String, scope origin: ChatScope, draft: Composing? = nil, trailing: OutgoingFile? = nil) {
         guard let scope, scope == origin else {
             note(NSLocalizedString("The files were not sent: the chat changed.", comment: ""))
             return
         }
         let hop = self.hop
-        let given = draft?.files ?? files
+        let given = (draft?.files ?? files) + (trailing.map { [$0] } ?? [])
         let givenFullQuality = draft?.fullQuality ?? false
         sendsInFlight += 1
+        // A voice note kept in the composer goes after the files and their text.
+        let named = files.filter { $0.fileClass != .voice }
+        let voices = named.isEmpty ? [] : files.filter { $0.fileClass == .voice }
+        let first = named.isEmpty ? files : named
+        let last = voices + (trailing.map { [$0] } ?? [])
+        let ids = (first + last).map(\.id)
+        filesLeaving.formUnion(ids)
+        let read = notices
         onHost { [weak self] host in
             // (Build 5, Codex round 2, finding 6) counted until the host has
             // taken it (its rows, in the report that comes before this hop).
             do {
-                try await host.sendFiles(files, caption: caption, scope: origin, trailing: trailing.map { [$0] } ?? [])
-                hop { self?.sendsInFlight -= 1 }
+                try await host.sendFiles(first, caption: caption, scope: origin, trailing: last)
+                hop {
+                    self?.sendsInFlight -= 1
+                    self?.drop(read)
+                    self?.answered(ids, taken: true)
+                }
             } catch {
                 let refusal = error as? PhoneHost.Refusal
                 let words: String
@@ -515,31 +545,60 @@ final class ChatFront: @unchecked Sendable {
                     words = (files + (trailing.map { [$0] } ?? [])).contains { $0.bytes.isEmpty }
                         ? NSLocalizedString("This file is empty and cannot be sent.", comment: "")
                         : NSLocalizedString("This file is larger than 50 MB and cannot be sent.", comment: "")
+                } else if refusal == .offline {
+                    words = given.allSatisfy { $0.fileClass == .voice }
+                        ? NSLocalizedString("No connection. Your voice note is still here. Send it again when you're back online.", comment: "")
+                        : NSLocalizedString("No connection. Your files are still here. Send them again when you're back online.", comment: "")
                 } else {
                     words = NSLocalizedString("The files could not be sent. Try again.", comment: "")
                 }
                 // (Round 1, R7) nothing of the batch left: what the user
-                // chose goes back into the composer (when it is empty), to
-                // be sent again with one tap.
+                // chose goes back into the composer, to be sent again with
+                // one tap.
                 let keep = refusal != .tooLarge
                 hop {
                     self?.sendsInFlight -= 1
-                    self?.note(words)
                     if keep { self?.restore(given, caption: caption, scope: origin, fullQuality: givenFullQuality) }
+                    self?.note(words, about: refusal == .offline ? given.map(\.id) : [])
+                    self?.answered(ids, taken: false)
                 }
             }
         }
     }
 
-    /// (Round 1, R7) files that did not leave go back into an empty composer
-    /// of the chat they were chosen in.
+    /// The assistant of this chat was deleted on its computer. What is in the
+    /// composer becomes "Not sent" in the chat, where it can still be read,
+    /// copied and opened. False: it could not be stored and is where it was.
+    @MainActor
+    func keepDraft() async -> Bool {
+        guard let typed = composing, typed.scope == place, !typed.text.isEmpty || !typed.files.isEmpty else { return true }
+        composing = nil
+        onChange?()
+        let files = typed.files.compactMap { $0.resolved(fullQuality: typed.fullQuality, compressTooLarge: true) }
+        let text = typed.text, scope = typed.scope
+        let kept = await withCheckedContinuation { (reply: CheckedContinuation<Bool, Never>) in
+            onHost { host in
+                reply.resume(returning: (try? await host.sendFiles(files, caption: text, scope: scope, sends: false)) != nil)
+            }
+        }
+        if !kept { restore(typed.files, caption: text, scope: scope, fullQuality: typed.fullQuality) }
+        answered(typed.files.map(\.id), taken: kept)
+        return kept
+    }
+
+    private func answered(_ ids: [UUID], taken: Bool) {
+        filesLeaving.subtract(ids)
+        onFilesAnswered?(ids, taken)
+    }
+
+    /// (Round 1, R7) files that did not leave go back into the composer of
+    /// the chat they were chosen in, before what was added there meanwhile.
     private func restore(_ files: [OutgoingFile], caption: String, scope origin: ChatScope, fullQuality: Bool = false) {
         guard let place, place == origin else { return }
-        if let typed = composing, typed.scope == origin, !typed.files.isEmpty || !typed.text.isEmpty { return }
         var next = composing?.scope == origin ? composing! : Composing(scope: origin)
-        next.files = files
-        next.text = caption
-        next.fullQuality = fullQuality
+        next.files = files + next.files
+        next.text = [caption, next.text].filter { !$0.isEmpty }.joined(separator: "\n")
+        next.fullQuality = fullQuality || next.fullQuality
         set(next)
     }
 
@@ -564,6 +623,7 @@ final class ChatFront: @unchecked Sendable {
             set(typed)
             return true
         }
+        var tooLarge = false
         if !typed.files.isEmpty, !voiceOnly {
             let chosen = typed.files.compactMap { $0.resolved(fullQuality: typed.fullQuality, compressTooLarge: compressTooLarge) }
             if chosen.count == typed.files.count {
@@ -572,10 +632,14 @@ final class ChatFront: @unchecked Sendable {
                 onChange?()
                 return true
             }
-            note(NSLocalizedString("At full quality, a file is larger than 50 MB and cannot be sent.", comment: ""))
+            tooLarge = true
         }
         set(typed)
         sendFiles([voice], caption: "", scope: typed.scope)
+        // After the voice note left: its own send doesn't take this away.
+        if tooLarge {
+            note(NSLocalizedString("At full quality, a file is larger than 50 MB and cannot be sent.", comment: ""))
+        }
         return true
     }
 
@@ -659,10 +723,14 @@ final class ChatFront: @unchecked Sendable {
         let hop = self.hop
         let epoch = cleared[scope.assistant, default: 0]
         sendsInFlight += 1
+        let read = notices
         onHost { [weak self] host in
             do {
                 try await host.say(text, scope: scope, localID: id.uuidString)
-                hop { self?.sendsInFlight -= 1 }
+                hop {
+                    self?.sendsInFlight -= 1
+                    self?.drop(read)
+                }
             } catch {
                 // One hop: the count and the refusal together (what the
                 // interface hears of a refused text is one thing).
@@ -727,10 +795,35 @@ final class ChatFront: @unchecked Sendable {
         }
     }
 
-    /// The app's own word at the end of the chat on the screen.
-    func note(_ text: String) {
+    /// The app's own word at the end of the chat on the screen. The same word
+    /// stands there once.
+    ///
+    /// `files`: it says that these are still in the composer, so it stands
+    /// only while one of them is there (`composing`). Every other word stands
+    /// until the host took something the user sent after it (`drop`).
+    func note(_ text: String, about files: [UUID] = []) {
         guard let scope else { return }
-        held.append(Held(id: UUID(), scope: scope, kind: .notice, text: text, at: Date()))
+        var about = Set(files)
+        guard about.isEmpty || !about.isDisjoint(with: draftFiles.map(\.id)) else { return }
+        held.removeAll {
+            guard $0.kind == .notice, $0.scope == scope, $0.text == text else { return false }
+            about.formUnion($0.files)
+            return true
+        }
+        held.append(Held(id: UUID(), scope: scope, kind: .notice, text: text, at: Date(), files: about))
+        onChange?()
+    }
+
+    /// The notices that stand there now, without those about files in the
+    /// composer. They go when the host has taken what the user is sending
+    /// now. One that is said meanwhile was not read yet, and stays.
+    private var notices: Set<UUID> {
+        Set(held.filter { $0.kind == .notice && $0.files.isEmpty }.map(\.id))
+    }
+
+    private func drop(_ read: Set<UUID>) {
+        guard held.contains(where: { read.contains($0.id) }) else { return }
+        held.removeAll { read.contains($0.id) }
         onChange?()
     }
 
@@ -746,11 +839,15 @@ final class ChatFront: @unchecked Sendable {
     /// question was asked about one (`pairing(with:)` at the moment the
     /// question was opened): another pairing with the same assistant,
     /// made since, is left alone.
-    func forget(assistant: String, device: String? = nil, done: (@Sendable (PhoneHost.Forgetting) -> Void)? = nil) {
+    ///
+    /// `erase`: the pairing's end and the erase of the chat are one request
+    /// ("Remove this computer" with its chats).
+    func forget(assistant: String, device: String? = nil, erase: Bool = false,
+                done: (@Sendable (PhoneHost.Forgetting) -> Void)? = nil) {
         let scope = self.scope
         let hop = self.hop
         onHost { [weak self] host in
-            let result = await host.forget(expected: assistant, scope: scope, device: device)
+            let result = await host.forget(expected: assistant, scope: scope, device: device, erase: erase)
             // The host's report of what it came to is on its way to the
             // interface's thread before this is (it reports before it
             // returns): the snapshot is the one after the forget.
@@ -854,8 +951,10 @@ final class ChatFront: @unchecked Sendable {
     /// before the request (and a report from before it may still be on
     /// its way). What is shown afterwards is what the host says then: it
     /// drops what it holds of the chat at the request itself.
-    func delete(assistant: String) {
-        guard !ended else { return }
+    ///
+    /// `done` (on the interface's thread): whether the request is recorded.
+    func delete(assistant: String, done: (@Sendable (Bool) -> Void)? = nil) {
+        guard !ended else { done?(false); return }
         cleared[assistant, default: 0] += 1
         deleting[assistant, default: 0] += 1
         held.removeAll { $0.scope.assistant == assistant }
@@ -872,7 +971,10 @@ final class ChatFront: @unchecked Sendable {
             // (The host's report of what it came to is on its way to the
             // interface's thread before this is.)
             let outcome = refusal
-            hop { self?.deleted(assistant, outcome) }
+            hop {
+                self?.deleted(assistant, outcome)
+                done?(outcome == nil)
+            }
         }
     }
 
@@ -1015,4 +1117,144 @@ final class PairingTicket: @unchecked Sendable {
 
     /// The device key of the request this attempt made, if it made one.
     var device: String? { lock.lock(); defer { lock.unlock() }; return request }
+}
+
+extension ChatFront {
+    /// "Remove this computer", for its assistant on this link: the same
+    /// forget as above and, with `erase`, its chat in the same request. When
+    /// that pairing is over already, only its chat is left to delete. One
+    /// that was made since is left alone, with its chat. True: nothing is
+    /// left to ask for. False: not done, or not known.
+    @MainActor
+    func remove(assistant: String, device: String, erase: Bool) async -> Bool {
+        var readable: Bool { !ended && hasReported && !snapshot.indeterminate }
+        guard readable else { return false }
+        if pairing(with: assistant) == device {
+            let result = await withCheckedContinuation { (reply: CheckedContinuation<PhoneHost.Forgetting, Never>) in
+                forget(assistant: assistant, device: device, erase: erase) { reply.resume(returning: $0) }
+            }
+            if result == .ended { return true }
+            guard readable, pairing(with: assistant) != device else { return false }
+        }
+        guard erase, pairing(with: assistant) == nil else { return true }
+        let kept = await withCheckedContinuation { (reply: CheckedContinuation<Bool?, Never>) in
+            onHost { host in reply.resume(returning: await host.keepsChat(of: assistant, from: device)) }
+        }
+        guard let unchanged = kept, readable else { return false }
+        guard unchanged, pairing(with: assistant) == nil else { return true }
+        return await withCheckedContinuation { (reply: CheckedContinuation<Bool, Never>) in
+            delete(assistant: assistant) { reply.resume(returning: $0) }
+        }
+    }
+
+    @MainActor
+    func assistantIntent(_ intent: AssistantDesk.Intent, using access: AssistantDesk.Access) async -> Bool {
+        let ticket = PairingTicket()
+        let admitted = await withTaskCancellationHandler {
+            while await answered(access, before: intent) {
+                let result = await withCheckedContinuation { (reply: CheckedContinuation<PhoneHost.Admission, Never>) in
+                    onHost { host in
+                        reply.resume(returning: await host.assistantIntent(intent, using: access, ticket: ticket))
+                    }
+                }
+                guard result == .asking else { return result == .admitted }
+                // Asked again just now: its report is on the way here.
+                await withCheckedContinuation { (reply: CheckedContinuation<Void, Never>) in hop { reply.resume() } }
+            }
+            return false
+        } onCancel: { ticket.revoke() }
+        // A refresh itself changes the reading. No callback may be applied
+        // to a different phone or generation, even for the same assistant.
+        return admitted && !ticket.isRevoked && !ended && scope == access.owner.scope
+    }
+
+    /// What was tapped on the screen waits while the computer is being asked
+    /// again. False once its answer is another one than what the tap was
+    /// made on, or none came in the usual time.
+    @MainActor
+    private func answered(_ access: AssistantDesk.Access, before intent: AssistantDesk.Intent) async -> Bool {
+        while !Task.isCancelled, let report = remote?.operations, report.stands(on: access) {
+            guard report.unanswered(for: intent) else { return true }
+            await nextUpdate()
+        }
+        return false
+    }
+
+    @MainActor
+    private func nextUpdate() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (reply: CheckedContinuation<Void, Never>) in
+                if ended || Task.isCancelled { reply.resume() } else { updates[id] = reply }
+            }
+        } onCancel: {
+            DispatchQueue.main.async { [weak self] in self?.updates.removeValue(forKey: id)?.resume() }
+        }
+    }
+
+    @MainActor
+    func enrollAssistant(_ target: AssistantIdentity, using access: AssistantDesk.Access,
+                         into extra: ChatFront, intent: EnrollmentIntent) async -> Bool {
+        guard !Task.isCancelled, !intent.cancelled, remote?.operations.access == access, !extra.ended else { return false }
+        // A newly reserved host may still be starting. Drain earlier work
+        // without blocking either serial queue while replies are in flight.
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            extra.onHost { _ in ready.resume() }
+        }
+        guard !Task.isCancelled, !intent.cancelled, remote?.operations.access == access, !extra.ended else { return false }
+        let handed = await host.enrollAssistant(target, using: access, into: extra.host, intent: intent)
+        return handed && !Task.isCancelled && !intent.cancelled && remote?.operations.access == access && !extra.ended
+    }
+
+    /// An existing front and a live check of the router's original selection.
+    /// The router must cancel the intent on any loss of ownership or consent,
+    /// including a switch away and back while the hosts are running.
+    @MainActor
+    struct FirstKeyDestination {
+        let front: ChatFront
+        let isCurrent: @MainActor () -> Bool
+    }
+
+    @MainActor
+    private final class FirstKeySelection {
+        var destination: FirstKeyDestination?
+    }
+
+    @MainActor
+    private func permitsFirstKey(_ access: AssistantDesk.Access, intent: EnrollmentIntent) -> Bool {
+        !Task.isCancelled && !intent.cancelled && !ended && scope == access.owner.scope &&
+            remote?.operations.access == access && snapshot.reconciled && !snapshot.mustErase &&
+            snapshot.unsettledDeletions.isEmpty && deleting.isEmpty
+    }
+
+    @MainActor
+    func enrollFirstKey(_ target: AssistantIdentity, using access: AssistantDesk.Access, intent: EnrollmentIntent,
+                        resolve: @MainActor @Sendable (AssistantOperationResult) async -> FirstKeyDestination?) async -> Bool {
+        guard permitsFirstKey(access, intent: intent) else { return false }
+        let selection = FirstKeySelection()
+        let device = await host.enrollFirstKey(target, using: access, intent: intent) { [self] result in
+            guard permitsFirstKey(access, intent: intent), let route = await resolve(result),
+                  permitsFirstKey(access, intent: intent),
+                  await host.permitsFirstKeyDrain(result, intent: intent) else { return nil }
+            // Catalog inspection and the host proof can both suspend. Check
+            // the front again before consulting the route or joining its queue.
+            @MainActor func current() -> Bool {
+                guard self.permitsFirstKey(access, intent: intent), route.front !== self,
+                      route.isCurrent(), self.permitsFirstKey(access, intent: intent) else { return false }
+                return !route.front.ended && route.front.deleting.isEmpty
+            }
+            guard current() else { return nil }
+            let extra = route.front
+            guard await intent.waitForDrain(of: extra), current() else { return nil }
+            selection.destination = route
+            return extra.host
+        }
+        guard let device, let destination = selection.destination else { return false }
+        guard destination.isCurrent(), !destination.front.ended, permitsFirstKey(access, intent: intent) else {
+            intent.cancel()
+            await destination.front.host.giveUp(device: device)
+            return false
+        }
+        return true
+    }
 }

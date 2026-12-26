@@ -86,6 +86,7 @@ struct PushRegistration: Sendable, Equatable {
     private(set) var pairing: String?
     private(set) var token: PushToken?
     private(set) var phase: Phase = .idle
+    private(set) var submittedRoute: PushRoute?
     /// A registration the computer could not save, or one that never left
     /// the phone, is asked again after these waits (one per failure in a
     /// row, the last one for ever after).
@@ -100,10 +101,24 @@ struct PushRegistration: Sendable, Equatable {
         guard next != pairing || nextToken != token else { return }
         pairing = next
         token = nextToken
+        submittedRoute = nil
         phase = .idle
         failures = 0
         notBefore = nil
     }
+
+    /// Whether a route could still go with a registration: one is to be
+    /// made, or the one the computer has came without a route.
+    var takesRoute: Bool { phase == .idle || (phase == .registered && submittedRoute == nil) }
+
+    /// An upgrade waits for the numbered registration to settle. A new
+    /// session must rediscover support, but does not undo a successful
+    /// registration. Storage backoff and permanent refusals still stand.
+    mutating func upgrade(to route: PushRoute) {
+        if phase == .registered, submittedRoute != route { phase = .idle }
+    }
+
+    mutating func submitting(_ route: PushRoute?) { submittedRoute = route }
 
     /// Whether a registration should be handed to the link now.
     func due(now: Int64) -> Bool {

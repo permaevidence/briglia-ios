@@ -1,3 +1,6 @@
+import struct BrigliaLink.PairingOffer
+import struct BrigliaLink.AssistantIdentity
+import struct BrigliaLink.ComputerDirectory
 import Foundation
 import Observation
 
@@ -47,6 +50,8 @@ protocol AssistantLink: AnyObject {
     /// out of it. The text and the files go together (`sendComposed`).
     func attach(_ file: PickedFile, for assistantID: String)
     func detach(_ fileID: UUID, for assistantID: String)
+    /// Files that were sent and are not in the chat yet (`ComposerFile.id`).
+    func filesLeaving(for assistantID: String) -> Set<UUID>
 
     func send(_ draft: Draft, to assistantID: String)
     func choose(_ choice: Choice, in messageID: UUID, assistantID: String)
@@ -70,6 +75,11 @@ protocol AssistantLink: AnyObject {
     /// The real link layer only (nil on sample data): Status and Settings as
     /// the computer reported them, and what came of the presses.
     func remote(for assistantID: String) -> RemoteView?
+    /// Capture the access value with the displayed data. Always pass the
+    /// same value back, including after local authentication for deletion.
+    func assistantOperations(for assistantID: String) -> AssistantDesk.Report?
+    @MainActor func assistantIntent(_ intent: AssistantDesk.Intent, using access: AssistantDesk.Access) async -> Bool
+    @MainActor func enrollAssistant(_ target: AssistantIdentity, using access: AssistantDesk.Access) async -> Bool
     /// The real link layer only: one of the computer's commands (its closed
     /// table: `PhoneCommand`). Nil when nothing was asked.
     @discardableResult
@@ -146,52 +156,195 @@ protocol AssistantLink: AnyObject {
     func dismissNotice()
 }
 
+extension AssistantLink {
+    func filesLeaving(for assistantID: String) -> Set<UUID> { [] }
+    func assistantOperations(for assistantID: String) -> AssistantDesk.Report? { nil }
+    @MainActor func assistantIntent(_ intent: AssistantDesk.Intent, using access: AssistantDesk.Access) async -> Bool { false }
+    @MainActor func enrollAssistant(_ target: AssistantIdentity, using access: AssistantDesk.Access) async -> Bool { false }
+}
+
+/// Only endpoints constructed with a real phone host can take part in
+/// enrollment. Grants do not pass through the app protocol.
+protocol AssistantEnrollmentEndpoint: AssistantLink {
+    var slot: LinkSlot { get }
+    @MainActor var enrollmentFront: ChatFront? { get }
+}
+
 @Observable
 final class AppStore {
     private let link: AssistantLink
-    /// True on the real link layer. Status, Stop, Settings and providers
-    /// are not connected to the computer yet there (its stages S8 to S9b):
-    /// the screens say so and show no sample values as if they were real.
     let isLive: Bool
-
+    private let sessions: ChatSessions
     private(set) var assistants: [Assistant] = []
-    var currentID: String = ""
+    private(set) var currentID = ""
     /// Bumped on every change from the link so derived reads refresh.
     private(set) var revision = 0
-    /// The assistant the phone is connected to, as last seen.
-    private var connectedID: String?
+
+    /// A delayed navigation may complete only until the next intentional
+    /// selection, even if the user taps the same row or goes A → B → A.
+    struct SelectionIntent: Equatable {
+        fileprivate let id = UUID()
+    }
+    private(set) var selection = SelectionIntent()
+    @ObservationIgnored private(set) var lastNavigation: ContinuousClock.Instant?
+    // A scanner starts an intent of its own before submitting the offer.
+    // Only an actual chat selection supersedes the presenting chat.
+    private(set) var lastChatSelection: SelectionIntent?
+    var aiRequests: [String: AIChoiceRequest] = [:]
+    let scannerConsent: ScannerConsent?
+    var scannerRouter: AssistantLinkRouter? { link as? AssistantLinkRouter }
+    private struct Connection {
+        let intent: SelectionIntent
+        let assistant: String
+        var accepted = false
+        var waiting = false
+        var candidate: AssistantTarget?
+    }
+    private var connection: Connection?
+    private var cancellation: String?
+    let updateDefaults: UserDefaults
+    /// What the app knows again after iOS ended it: the chat that was open
+    /// last, and what was not read yet (`ChatSessions`). Nil: nothing.
+    private let memory: UserDefaults?
+    private static let openKey = "openChat"
+    @ObservationIgnored private var faces: KeptFaces
+    /// The chat to go back to when the app starts, as soon as the phone
+    /// knows it: within a few seconds, and only until another is chosen.
+    @ObservationIgnored private var returning: (id: String, until: ContinuousClock.Instant)?
     /// (Media slice) photos and videos being prepared for the composer.
     let media = MediaQueue()
     /// (Media slice) the voice note playing, one at a time.
     let voice = VoicePlayer()
     var updateActions = UpdateActions()
+    /// After every change from the link (`NotificationTap`).
+    @ObservationIgnored var onReload: (() -> Void)?
 
-    init(link: AssistantLink, isLive: Bool = false) {
-        self.link = link
-        self.isLive = isLive
-        self.assistants = link.assistants
-        self.currentID = link.assistants.first?.id ?? ""
-        self.connectedID = link.assistants.first { !$0.state.isDisconnected }?.id
-        observeUpdates()
-        link.onChange = { [weak self] in
-            guard let self else { return }
-            self.assistants = self.link.assistants
-            // An assistant the phone has just been connected to is the
-            // one on the screen.
-            let connected = self.assistants.first { !$0.state.isDisconnected }?.id
-            if let connected, connected != self.connectedID { self.currentID = connected }
-            self.connectedID = connected
-            if !self.assistants.contains(where: { $0.id == self.currentID }) {
-                self.currentID = self.assistants.first?.id ?? ""
-            }
-            self.revision += 1
-            self.observeUpdates()
-        }
+    convenience init(link: AssistantLink, isLive: Bool = false, scannerConsent: ScannerConsent? = nil,
+                     memory: UserDefaults? = nil) {
+        self.init(link: link, isLive: isLive, updateDefaults: .standard, scannerConsent: scannerConsent, memory: memory)
     }
 
-    private func observeUpdates() {
-        guard let id = connectedID, let scope = chatKey(of: id), let remote = link.remote(for: id) else { return }
-        updateActions.observe(remote, scope: scope)
+    init(link: AssistantLink, isLive: Bool, updateDefaults: UserDefaults, scannerConsent: ScannerConsent? = nil,
+         memory: UserDefaults? = nil) {
+        self.link = link
+        self.scannerConsent = scannerConsent
+        self.isLive = isLive
+        self.updateDefaults = updateDefaults
+        self.memory = memory
+        faces = KeptFaces(memory)
+        sessions = ChatSessions(link, defaults: memory)
+        returning = memory?.string(forKey: Self.openKey).map { ($0, ContinuousClock().now + .seconds(5)) }
+        reload()
+        link.onChange = { [weak self] in self?.reload() }
+    }
+
+    private func reload() {
+        let wasConnected = current?.state.isDisconnected == false
+        assistants = sessions.rows(selected: currentID)
+        let lists = pairedComputers
+        faces.note(lists, rows: assistants, complete: link.stateKnown)
+        for index in assistants.indices { faces.apply(to: &assistants[index], lists: lists) }
+        // The demo's Forget flow switches to its other example. Real
+        // conversations stay selected when they become read-only.
+        let demoForgotCurrent = !isLive && link is MockLink && wasConnected && current?.state.isDisconnected == true
+        if current == nil || demoForgotCurrent {
+            currentID = assistants.first(where: { !$0.state.isDisconnected })?.id ?? assistants.first?.id ?? ""
+        }
+        comeBack()
+        revision += 1
+        let targets = assistants.compactMap(\.chatTarget)
+        updateActions.retain(targets)
+        let places = Set(targets.compactMap(\.place))
+        aiRequests = aiRequests.filter { places.contains($0.key) }
+        localSends = localSends.filter { places.contains($0.key) }
+        if let voiceOrigin, sessions.active(place: voiceOrigin.place) == nil {
+            self.voiceOrigin = nil
+            reportCancellation()
+        }
+        for row in assistants where !row.state.isDisconnected {
+            guard let scope = sessions.updateScope(for: row.id), row.chatTarget?.chat != nil,
+                  let remote = link.remote(for: row.id) else { continue }
+            updateActions.observe(remote, scope: scope, defaults: updateDefaults, owner: row.chatTarget)
+        }
+        reconcileConnection()
+        scannerConsent?.active?.reconcile()
+        onReload?()
+    }
+
+    /// Not a selection of the user: a tapped alert or a shared file still
+    /// opens its own chat.
+    private func comeBack() {
+        guard let last = returning else { return }
+        let row = assistants.first { $0.id == last.id }
+        // Not there: erased, or not read from the phone's storage yet.
+        guard row != nil || link.stateKnown else { return }
+        returning = nil
+        guard let row, row.id != currentID, ContinuousClock().now < last.until else { return }
+        sessions.leave(currentID)
+        currentID = row.id
+        // Of several chats that are only kept, the phone reads the one that
+        // is looked at.
+        if row.state.isDisconnected { link.markRead(assistantID: row.id) }
+    }
+
+    // MARK: Selection
+    // Supply the router via init(link:isLive:). Its background enrollments,
+    // reports and reconnects only call reload(). The sidebar uses select(_:)
+    // on a published row, or selectChat(_:) with a captured target.
+    // Shares must first match their durable chatKey and deletion token.
+    // Deep links and notification taps must resolve an authenticated ID
+    // and verify their chat before capturing. Never fall back to currentID
+    // or a display name. Passive deliveries do not request selection.
+
+    func captureChat(_ id: String) -> AssistantTarget? {
+        _ = revision
+        return sessions.capture(id)
+    }
+
+    func beginSelection() -> SelectionIntent {
+        lastNavigation = ContinuousClock().now
+        scannerConsent?.active?.withdraw()
+        connection = nil
+        selection = SelectionIntent()
+        return selection
+    }
+
+    /// Keep the intent from the user's gesture across any asynchronous
+    /// lookup. A stale, missing or foreign target never marks a chat read.
+    @discardableResult
+    func selectChat(_ target: AssistantTarget?, ifUnchanged intent: SelectionIntent? = nil, alert: Bool = false) -> Bool {
+        guard let target, intent == nil || intent == selection,
+              captureChat(target.assistant) == target else { return false }
+        lastChatSelection = beginSelection()
+        if currentID != target.assistant {
+            // The user has seen the chat he goes away from. The one that only
+            // stood here when he tapped an alert of another: perhaps not.
+            if !alert { sessions.read(currentID) }
+            sessions.leave(currentID)
+            currentID = target.assistant
+        }
+        returning = nil
+        memory?.set(currentID, forKey: Self.openKey)
+        return markRead(target)
+    }
+
+    func select(_ assistant: Assistant) {
+        selectChat(assistant.chatTarget ?? captureChat(assistant.id))
+    }
+
+    @discardableResult
+    func markRead(_ target: AssistantTarget?) -> Bool {
+        guard let target, target == self.target,
+              let index = assistants.firstIndex(where: { $0.id == target.assistant }) else { return false }
+        sessions.read(target.assistant)
+        if assistants[index].unread != 0 { assistants[index].unread = 0 }
+        link.markRead(assistantID: target.assistant)
+        return true
+    }
+
+    var updateScope: String {
+        _ = revision
+        return sessions.updateScope(for: currentID) ?? currentID
     }
 
     var isPaired: Bool { !assistants.isEmpty }
@@ -199,14 +352,21 @@ final class AppStore {
     var stateKnown: Bool { _ = revision; return link.stateKnown }
     var current: Assistant? { assistants.first { $0.id == currentID } }
 
-    var messages: [ChatMessage] { _ = revision; return link.messages(for: currentID) }
+    var messages: [ChatMessage] {
+        guard let target else { return [] }
+        return link.messages(for: target.assistant).map {
+            var row = $0
+            row.chatTarget = target
+            return row
+        }
+    }
     #if DEBUG
     var demoLink: MockLink? { _ = revision; return link as? MockLink }
     #endif
     var status: StatusSnapshot { _ = revision; return link.status(for: currentID) }
     var settings: AssistantSettings {
         get { _ = revision; return link.settings(for: currentID) }
-        set { link.update(newValue, assistantID: currentID) }
+        set { if sessions.active(target) { link.update(newValue, assistantID: currentID) } }
     }
     var providers: [ProviderOption] { _ = revision; return link.providers(for: currentID) }
     /// Models of the provider in use.
@@ -219,11 +379,15 @@ final class AppStore {
     var changeIsWaiting: Bool { !status.pendingChanges.isEmpty }
 
     func addProvider(_ request: ProviderRequest, completion: @escaping (ProviderCheck) -> Void) {
+        guard sessions.active(target) else { completion(.failed(L("This chat is no longer available."))); return }
         link.addProvider(request, assistantID: currentID, completion: completion)
     }
-    func removeProvider(_ id: String) { link.removeProvider(id, assistantID: currentID) }
+    func removeProvider(_ id: String) {
+        if sessions.active(target) { link.removeProvider(id, assistantID: currentID) }
+    }
     func chatGPTSignInURL() -> URL { link.chatGPTSignInURL(assistantID: currentID) }
     func finishChatGPTSignIn(completion: @escaping (ProviderCheck) -> Void) {
+        guard sessions.active(target) else { completion(.failed(L("This chat is no longer available."))); return }
         link.finishChatGPTSignIn(assistantID: currentID, completion: completion)
     }
     /// Switch provider; the model follows to that provider's first choice.
@@ -242,12 +406,14 @@ final class AppStore {
     var relays: [Relay] { _ = revision; return link.relays(for: currentID) }
 
     /// The real link layer: what the computer reported (nil on sample data).
-    var remote: RemoteView? { _ = revision; return link.remote(for: currentID) }
+    var remote: RemoteView? { sessions.active(target) ? link.remote(for: currentID) : nil }
     /// The real link layer, paired with the assistant on the screen: Status
     /// and Settings come from the computer and change it.
     var isRemote: Bool { isLive && current.map { !$0.state.isDisconnected } == true }
     @discardableResult
-    func run(_ command: PhoneCommand) -> UUID? { link.run(command, assistantID: currentID) }
+    func run(_ command: PhoneCommand) -> UUID? {
+        sessions.active(target) ? link.run(command, assistantID: currentID) : nil
+    }
     /// A command asked for the assistant a question was opened for, and no
     /// other; (round 1, R2) in the chat it was opened in, and no other.
     @discardableResult
@@ -271,11 +437,48 @@ final class AppStore {
     /// (Round 1, R2) a question stands for a request to the computer only
     /// while the chat it was opened in is still the chat on the screen.
     func standsInChat(_ target: AssistantTarget?) -> Bool {
-        guard stands(target), let target else { return false }
-        return target.chat == nil || target.chat == link.chatID(for: target.assistant)
+        target == self.target && sessions.active(target)
     }
+
+    func aiReport(for target: AssistantTarget) -> AssistantDesk.Report? {
+        _ = revision
+        guard isLive, sessions.active(target), let report = link.assistantOperations(for: target.assistant)?.displayed,
+              let access = report.access, access.owner.pairing > 0, access.assistant == target.assistant,
+              access.owner.scope.device == target.pairing,
+              ChatFront.identity(access.owner.scope) == target.chat else { return nil }
+        return report
+    }
+
+    /// The last list this chat's computer sent, also while it can't be asked.
+    /// Only for names: `aiReport` says what the computer allows now.
+    func lastList(for target: AssistantTarget) -> ComputerDirectory? {
+        _ = revision
+        guard isLive, sessions.active(target), let list = link.assistantOperations(for: target.assistant)?.known,
+              list.computer.hex == target.assistant else { return nil }
+        return list
+    }
+
+    /// What was saved with this chat's pairing: its number, and which
+    /// assistant of which computer it is with. Known also while the computer
+    /// can't be asked. Nil: not read yet.
+    func saved(for target: AssistantTarget) -> (pairing: Int64, computer: String?, identity: AssistantIdentity?)? {
+        _ = revision
+        guard isLive, sessions.active(target), let report = link.assistantOperations(for: target.assistant),
+              let owner = report.owner, owner.scope.assistant == target.assistant,
+              owner.scope.device == target.pairing, ChatFront.identity(owner.scope) == target.chat else { return nil }
+        return (owner.pairing, report.computer?.hex, report.identity)
+    }
+
+    @MainActor
+    func sendAIIntent(_ intent: AssistantDesk.Intent, from context: AIChoiceContext) async -> Bool {
+        guard !Task.isCancelled, context.permits(intent, in: self) else { return false }
+        return await link.assistantIntent(intent, using: context.access)
+    }
+
     @discardableResult
-    func changeRoute(_ change: RouteChange.Change) -> UUID? { link.changeRoute(change, assistantID: currentID) }
+    func changeRoute(_ change: RouteChange.Change) -> UUID? {
+        sessions.active(target) ? link.changeRoute(change, assistantID: currentID) : nil
+    }
     func refreshRemote() { link.refreshRemote(assistantID: currentID) }
     func hostPicker(open: Bool) { link.hostPicker(open: open, assistantID: currentID) }
     func hostRetry() { link.hostRetry(assistantID: currentID) }
@@ -294,41 +497,74 @@ final class AppStore {
         let place: String
         let id = UUID()
     }
-    private(set) var localSend: LocalSend?
+    private var localSends: [String: LocalSend] = [:]
+    var localSend: LocalSend? { localSends[composerPlace] }
 
-    func send(_ draft: Draft) {
-        if !isLive || !draft.text.isEmpty { localSend = LocalSend(place: composerPlace) }
-        link.send(draft, to: currentID)
+    private func signalSend(_ target: AssistantTarget) {
+        guard let place = target.place else { return }
+        localSends[place] = LocalSend(place: place)
     }
-    /// The composer of the chat on the screen (see `AssistantLink.composer`).
+
+    func send(_ draft: Draft) { send(draft, to: target) }
+
+    @discardableResult
+    func send(_ draft: Draft, to target: AssistantTarget?) -> Bool {
+        guard let target, sessions.active(target) else { reportCancellation(); return false }
+        if !isLive || !draft.text.isEmpty { signalSend(target) }
+        link.send(draft, to: target.assistant)
+        return true
+    }
+
     var composerText: String {
-        get { _ = revision; return link.composer(for: currentID).text }
-        set { link.compose(newValue, for: currentID) }
+        get { composer.text }
+        set { compose(newValue, for: target) }
+    }
+    func compose(_ text: String, for target: AssistantTarget?) {
+        guard let target, sessions.active(target) else { return }
+        link.compose(text, for: target.assistant)
     }
     var isRecording: Bool {
-        get { _ = revision; return link.composer(for: currentID).recording }
-        set { link.record(newValue, for: currentID) }
-    }
-    func sendComposed(compressTooLarge: Bool = false) {
-        let draft = composer
-        if (!draft.text.isEmpty || !draft.files.isEmpty) && (compressTooLarge || !draft.fullQualityTooLarge) {
-            localSend = LocalSend(place: composerPlace)
+        get { composer.recording }
+        set {
+            guard sessions.active(target) else { return }
+            link.record(newValue, for: currentID)
         }
-        link.sendComposed(to: currentID, compressTooLarge: compressTooLarge)
     }
-    /// (Media slice) the composer's "Full quality" switch.
+
+    func sendComposed(compressTooLarge: Bool = false) {
+        sendComposed(for: target, compressTooLarge: compressTooLarge)
+    }
+
+    /// Keep a confirmation bound to the exact draft it described too.
+    @discardableResult
+    func sendComposed(for target: AssistantTarget?, compressTooLarge: Bool = false,
+                      expected: ComposerState? = nil) -> Bool {
+        guard let target, let draft = composer(for: target), expected == nil || draft == expected else {
+            reportCancellation()
+            return false
+        }
+        if (!draft.text.isEmpty || !draft.files.isEmpty) && (compressTooLarge || !draft.fullQualityTooLarge) {
+            signalSend(target)
+        }
+        link.sendComposed(to: target.assistant, compressTooLarge: compressTooLarge)
+        return true
+    }
+
     var composerFullQuality: Bool {
-        get { _ = revision; return link.composer(for: currentID).fullQuality }
-        set { link.setFullQuality(newValue, for: currentID) }
+        get { composer.fullQuality }
+        set { setFullQuality(newValue, for: target) }
     }
-    var composer: ComposerState { _ = revision; return link.composer(for: currentID) }
-    /// (Media slice) the chat the composer belongs to: the assistant on the
-    /// screen and the pairing's chat with it. A photo or a video prepared for
-    /// one place is given to the composer only in that place.
-    var composerPlace: String {
+    func setFullQuality(_ on: Bool, for target: AssistantTarget?) {
+        guard let target, sessions.active(target) else { return }
+        link.setFullQuality(on, for: target.assistant)
+    }
+    func composer(for target: AssistantTarget?) -> ComposerState? {
         _ = revision
-        return place(of: currentID)
+        guard let target, sessions.active(target) else { return nil }
+        return link.composer(for: target.assistant)
     }
+    var composer: ComposerState { composer(for: target) ?? ComposerState() }
+    var composerPlace: String { place(of: currentID) }
 
     /// (Build 5, Codex round 1, finding 1) the chat of an assistant as it
     /// outlives a restart (`ShareIntake`'s targets): the assistant and the
@@ -345,105 +581,166 @@ final class AppStore {
         return link.composerGeneration(for: id)
     }
 
-    /// (Build 5) the chat of any assistant, as `composerPlace` says it for the
-    /// one on the screen.
-    func place(of id: String) -> String {
-        _ = revision
-        return id + "|" + (link.chatID(for: id) ?? "") + "|" + String(link.composerGeneration(for: id))
-    }
-    /// (Media slice) a prepared file reaches the composer only if the chat it
-    /// was chosen in is still the one on the screen. True: it was given.
-    @discardableResult
-    func attachPrepared(_ file: PickedFile, place: String) -> Bool {
-        guard place == composerPlace, composer.files.count < PickedFile.maximumCount else { return false }
-        link.attach(file, for: currentID)
-        return true
-    }
-    func sendRecording(_ audio: PickedFile?, compressTooLarge: Bool = false, voiceOnly: Bool = false) {
-        // The demo sends a sample note. On the live link nil ends a failed recording.
-        if audio != nil || !isLive { localSend = LocalSend(place: composerPlace) }
-        link.sendRecording(audio, to: currentID, compressTooLarge: compressTooLarge, voiceOnly: voiceOnly)
-    }
+    /// In-process only. Never parse this value or substitute chatKey for it.
+    func place(of id: String) -> String { captureChat(id)?.place ?? "" }
 
-    // MARK: Where a picked or recorded file goes (Codex round 1, R2)
-
-    /// A pick of photos or videos, or a photo being taken, begins: its
-    /// result goes to the composer of the chat on the screen now, and to no
-    /// other (a chat left, deleted or wiped while the picker is open).
+    /// A picker, camera or document importer captures this before presenting.
     func beginPicking() -> String { composerPlace }
 
-    /// One photo or video into the media queue for `origin` (from
-    /// `beginPicking`), if that is still the chat on the screen, at most ten
-    /// files with those being prepared. False: nothing was begun.
+    @discardableResult
+    func attachPrepared(_ file: PickedFile, place: String) -> Bool {
+        guard let owner = sessions.active(place: place) else { reportCancellation(); return false }
+        guard link.composer(for: owner.assistant).files.count < PickedFile.maximumCount else {
+            cancellation = L("Only 10 files can go in one message. Some of what you shared was not added.")
+            return false
+        }
+        link.attach(file, for: owner.assistant)
+        return true
+    }
+
     @MainActor @discardableResult
     func prepare(name: String, kind: PickedFile.Kind, origin: String,
                  work: @escaping @Sendable (@escaping @Sendable (Double) -> Void) async -> Result<PickedFile, MediaRefusal>) -> Bool {
-        guard origin == composerPlace, composer.files.count + media.items(in: origin).count < PickedFile.maximumCount else { return false }
+        guard let owner = sessions.active(place: origin) else { reportCancellation(); return false }
+        let count = link.composer(for: owner.assistant).files.count + media.items(in: origin).count
+        guard count < PickedFile.maximumCount else { return false }
         media.begin(name: name, kind: kind, place: origin, work: work) { [weak self] file, place in
             self?.attachPrepared(file, place: place)
         }
         return true
     }
 
-    /// One recording: where it began, and which one it is.
+    @MainActor
+    func cancelInvalidMedia() {
+        for item in media.items where sessions.active(place: item.place) == nil {
+            media.cancel(item.id)
+            reportCancellation()
+        }
+    }
+
+    /// One microphone. Capture the route before permission or encoding
+    /// suspends. A later recording always has a distinct ID.
     struct VoiceOrigin: Equatable {
         let place: String
         let id: UUID
     }
-    /// The recording under way, if any.
     private(set) var voiceOrigin: VoiceOrigin?
 
-    /// A recording begins in the chat on the screen.
     func beginRecording() -> VoiceOrigin {
+        cancelRecording()
         let origin = VoiceOrigin(place: composerPlace, id: UUID())
-        voiceOrigin = origin
+        if sessions.active(target) { voiceOrigin = origin }
         return origin
     }
 
-    /// The recording of `origin` is ready (encoded): it is sent only if it is
-    /// still the recording under way and its chat is still the one on the
-    /// screen (a note encoded after the chat changed, or after another
-    /// recording began, is dropped). True: it was given to the link.
+    func recordingOwner(_ origin: VoiceOrigin) -> AssistantTarget? {
+        guard origin == voiceOrigin else { return nil }
+        return sessions.active(place: origin.place)
+    }
+
+    /// Only the visible recorder may control the microphone or idle timer.
+    func stillRecording(_ origin: VoiceOrigin) -> Bool {
+        recordingOwner(origin) != nil && origin.place == composerPlace
+    }
+
+    /// Once Send was pressed, encoding can finish with another chat visible.
     @discardableResult
     func finishRecording(_ audio: PickedFile?, origin: VoiceOrigin, compressTooLarge: Bool = false, voiceOnly: Bool = false) -> Bool {
-        guard origin == voiceOrigin, origin.place == composerPlace else { return false }
+        guard origin == voiceOrigin else { return false }
+        guard let owner = recordingOwner(origin) else {
+            voiceOrigin = nil
+            reportCancellation()
+            return false
+        }
         voiceOrigin = nil
-        sendRecording(audio, compressTooLarge: compressTooLarge, voiceOnly: voiceOnly)
+        sendRecording(audio, to: owner, compressTooLarge: compressTooLarge, voiceOnly: voiceOnly)
         return true
     }
 
-    /// (Build 5) whether the recording of `origin` is still the one under way
-    /// in the chat on the screen (the view asks before it shows a question
-    /// about the files that would go with it).
-    func stillRecording(_ origin: VoiceOrigin) -> Bool { origin == voiceOrigin && origin.place == composerPlace }
+    func sendRecording(_ audio: PickedFile?, compressTooLarge: Bool = false, voiceOnly: Bool = false) {
+        // Legacy synchronous entry point. With several hosts the encoder
+        // must supply its own origin via finishRecording(_:origin:).
+        guard !(link is AssistantLinkRouter) else { reportCancellation(); return }
+        guard let target, sessions.active(target) else { return }
+        sendRecording(audio, to: target, compressTooLarge: compressTooLarge, voiceOnly: voiceOnly)
+    }
 
-    /// (Build 5, Codex round 3) sends the screens have begun and not handed to
-    /// the link yet (a voice note being encoded after Send): the app's extra
-    /// time behind waits for them.
+    private func sendRecording(_ audio: PickedFile?, to owner: AssistantTarget, compressTooLarge: Bool, voiceOnly: Bool) {
+        if audio != nil || !isLive { signalSend(owner) }
+        link.sendRecording(audio, to: owner.assistant, compressTooLarge: compressTooLarge, voiceOnly: voiceOnly)
+    }
+
+    /// The chat of a running recording was left: the voice note waits in that
+    /// chat's composer, also after a restart, and goes when the user sends it.
+    @MainActor
+    func keepRecording(_ audio: PickedFile?, origin: VoiceOrigin) {
+        guard origin == voiceOrigin else { return }
+        let owner = recordingOwner(origin)
+        cancelRecording()
+        guard let owner else { reportCancellation(); return }
+        guard let audio else { cancellation = L("The voice note could not be recorded."); return }
+        ShareIntake.keep(audio, for: owner, store: self, root: SharedStaging.root())
+        // With ten files there already, it is shown once there is room.
+        if link.composer(for: owner.assistant).files.count < PickedFile.maximumCount {
+            link.attach(audio, for: owner.assistant)
+        }
+    }
+
+    /// Without a connection a voice note can come back to the composer. Unlike
+    /// a photo it can't be chosen again, so it's also kept for a restart until
+    /// the chat has it.
+    @MainActor
+    func keepWhileOffline(_ audio: PickedFile?, origin: VoiceOrigin) {
+        guard let audio, let owner = recordingOwner(origin),
+              let state = assistants.first(where: { $0.id == owner.assistant })?.state, state.isOffline || state == .connecting else { return }
+        ShareIntake.keep(audio, for: owner, store: self, root: SharedStaging.root())
+    }
+
+    /// Background flush waits for every send already in preparation.
     var sendsPreparing = 0
 
-    /// The recording under way is cancelled.
-    func cancelRecording() { voiceOrigin = nil }
-    var composerFiles: [ComposerFile] { _ = revision; return link.composer(for: currentID).files }
-    func attach(_ file: PickedFile) { link.attach(file, for: currentID) }
-    func detach(_ fileID: UUID) { link.detach(fileID, for: currentID) }
-    func choose(_ choice: Choice, in message: ChatMessage) { link.choose(choice, in: message.id, assistantID: currentID) }
-    func retry(_ message: ChatMessage) {
-        localSend = LocalSend(place: composerPlace)
-        link.retry(message.id, assistantID: currentID)
+    func cancelRecording() {
+        guard let origin = voiceOrigin else { return }
+        let owner = recordingOwner(origin)
+        voiceOrigin = nil
+        if let owner, link.composer(for: owner.assistant).recording {
+            link.record(false, for: owner.assistant)
+        }
     }
-    func stop() { link.stop(assistantID: currentID) }
-    func perform(_ action: AssistantAction) { link.perform(action, assistantID: currentID) }
-    func rename(to name: String) { if namesAreEditable { link.rename(assistantID: currentID, to: name) } }
+
+    var composerFiles: [ComposerFile] { composer.files }
+    func attach(_ file: PickedFile) { attachPrepared(file, place: composerPlace) }
+    func detach(_ fileID: UUID) { detach(fileID, for: target) }
+    func detach(_ fileID: UUID, for target: AssistantTarget?) {
+        guard let target, sessions.active(target) else { return }
+        link.detach(fileID, for: target.assistant)
+        // A kept voice note that was taken out is not offered again.
+        ShareIntake.release(fileID, root: SharedStaging.root())
+    }
+    var filesLeaving: Set<UUID> { target.map { link.filesLeaving(for: $0.assistant) } ?? [] }
+    func choose(_ choice: Choice, in message: ChatMessage) {
+        guard let owner = message.chatTarget, sessions.active(owner) else { return }
+        link.choose(choice, in: message.id, assistantID: owner.assistant)
+    }
+    func retry(_ message: ChatMessage) {
+        guard message.canRetry, let owner = message.chatTarget, sessions.active(owner) else {
+            reportCancellation()
+            return
+        }
+        signalSend(owner)
+        link.retry(message.id, assistantID: owner.assistant)
+    }
+    func stop() { if sessions.active(target) { link.stop(assistantID: currentID) } }
+    func perform(_ action: AssistantAction) {
+        if sessions.active(target) { link.perform(action, assistantID: currentID) }
+    }
+    func rename(to name: String) { rename(target, to: name) }
 
     // MARK: Questions on the screen
 
     /// What a question that is opened now is about: the assistant on the
     /// screen, and the pairing with it if there is one.
-    var target: AssistantTarget? {
-        guard let current else { return nil }
-        return AssistantTarget(assistant: current.id, pairing: link.pairingID(for: current.id), chat: link.chatID(for: current.id))
-    }
+    var target: AssistantTarget? { captureChat(currentID) }
 
     /// Whether a question still stands: the assistant it was opened for
     /// is still there and is still the one on the screen. A question
@@ -459,7 +756,7 @@ final class AppStore {
     /// opened for, and no other. True: the link was asked.
     @discardableResult
     func deleteChat(_ target: AssistantTarget?) -> Bool {
-        guard stands(target), let target else { return false }
+        guard let target, target == self.target else { return false }
         // (Build 5, Codex round 2) what was shared for this chat goes with it,
         // whatever happens before the next targets are written.
         if isLive { ShareIntake.noteDeletion(of: target.assistant) }
@@ -470,7 +767,7 @@ final class AppStore {
     /// "Forget this assistant": the pairing the question was opened for.
     @discardableResult
     func forget(_ target: AssistantTarget?) -> Bool {
-        guard stands(target), let target else { return false }
+        guard standsInChat(target), let target else { return false }
         link.forget(assistantID: target.assistant, pairing: target.pairing)
         return true
     }
@@ -485,7 +782,7 @@ final class AppStore {
     func rename(_ target: AssistantTarget?, to name: String) -> Bool {
         // (Round 2) nothing is asked of the real link layer.
         guard namesAreEditable else { return false }
-        guard stands(target), let target else { return false }
+        guard standsInChat(target), let target else { return false }
         link.rename(assistantID: target.assistant, to: name)
         return true
     }
@@ -493,26 +790,85 @@ final class AppStore {
     @discardableResult
     func stop(_ target: AssistantTarget?) -> Bool {
         if isRemote { return act(.stop, for: target) != nil }
-        guard stands(target), let target else { return false }
+        guard standsInChat(target), let target else { return false }
         link.stop(assistantID: target.assistant)
         return true
     }
 
     @discardableResult
     func removeProvider(_ id: String, of target: AssistantTarget?) -> Bool {
-        guard stands(target), let target else { return false }
+        guard standsInChat(target), let target else { return false }
         link.removeProvider(id, assistantID: target.assistant)
         return true
     }
-    func select(_ assistant: Assistant) { currentID = assistant.id; link.markRead(assistantID: assistant.id) }
-    func pair(code: String, completion: @escaping (PairingProblem?) -> Void) { link.pair(code: code, completion: completion) }
+    /// Only intentional scanner requests enter here. A nil completion
+    /// admits a request, it does not identify a successful connection.
+    /// Keep only the public key from the offer while waiting for both.
+    func pair(code: String, completion: @escaping (PairingProblem?) -> Void) {
+        // The installed app accepts only a reviewed scanner transaction.
+        // A stray legacy call must not even supersede an active selection.
+        guard scannerConsent == nil else { completion(.withdrawn); return }
+        let intent = beginSelection()
+        if let offer = try? PairingOffer(payload: code.trimmingCharacters(in: .whitespacesAndNewlines)),
+           !sessions.active(captureChat(offer.assistant.hex)) {
+            connection = Connection(intent: intent, assistant: offer.assistant.hex)
+        }
+        link.pair(code: code) { [weak self] problem in
+            if let self, self.connection?.intent == intent {
+                if problem == nil {
+                    self.connection?.accepted = true
+                    self.reconcileConnection()
+                } else {
+                    self.connection = nil
+                }
+            }
+            completion(problem)
+        }
+    }
+
+    private func reconcileConnection() {
+        guard var pending = connection, pending.intent == selection else { return }
+        let candidate = captureChat(pending.assistant)
+        if let candidate, sessions.active(candidate) {
+            guard pending.candidate == nil || pending.candidate == candidate else {
+                connection = nil
+                return
+            }
+            pending.candidate = candidate
+            if pending.accepted {
+                selectChat(candidate, ifUnchanged: pending.intent)
+                return
+            }
+        } else if pending.candidate != nil || link.pairingRemoved != nil || (pending.waiting && link.pairing == nil) {
+            connection = nil
+            return
+        } else if link.pairing != nil {
+            pending.waiting = true
+        }
+        connection = pending
+    }
+
     var pairing: PairingWait? { _ = revision; return link.pairing }
-    func cancelPairing() { link.cancelPairing() }
+    func cancelPairing() {
+        if let scannerConsent {
+            scannerConsent.active?.withdraw()
+            return
+        }
+        connection = nil
+        link.cancelPairing()
+    }
     var pairingRemoved: String? { _ = revision; return link.pairingRemoved }
     func dismissPairingRemoved() { link.dismissPairingRemoved() }
-    /// True while the phone is connected to an assistant (one at a time
-    /// on the real link layer for now).
     var hasConnection: Bool { assistants.contains { !$0.state.isDisconnected } }
-    var notice: String? { _ = revision; return link.notice }
-    func dismissNotice() { link.dismissNotice() }
+
+    func reportCancellation() {
+        cancellation = L("The chat on the screen changed, so nothing was done. Try again.")
+    }
+    var notice: String? { _ = revision; return cancellation ?? link.notice }
+    func dismissNotice() {
+        if cancellation != nil { cancellation = nil } else { link.dismissNotice() }
+    }
+    /// The chat `notice` is about, when it can't be opened: it can be tried
+    /// again or given up.
+    var unreadableChat: LinkSlot? { _ = revision; return cancellation == nil ? scannerRouter?.unreadableChat : nil }
 }

@@ -23,6 +23,7 @@ extension RemoteView {
 struct RemoteProvidersSection: View {
     @Environment(AppStore.self) private var store
     @Environment(ProviderDraft.self) private var draft
+    @Environment(\.settingsLayout) private var layout
     @Binding var path: [SettingsPage]
 
     var body: some View {
@@ -34,7 +35,7 @@ struct RemoteProvidersSection: View {
                     ChoiceRow(title: provider.name, note: provider.detail, selected: route.provider == provider.id) {
                         store.changeRoute(.provider(provider.id))
                     }
-                    manage(provider.id)
+                    if !layout.several { manage(provider.id) }
                 }
             }
             ForEach(remote?.servers ?? [], id: \.id) { server in
@@ -42,22 +43,20 @@ struct RemoteProvidersSection: View {
                     ChoiceRow(title: server.name, note: server.model, selected: route.provider == "server" && route.server == server.id) {
                         store.changeRoute(.server(server.id))
                     }
-                    manage("server:" + server.id)
+                    if !layout.several { manage("server:" + server.id) }
                 }
             }
             // (Fourth slice, round 1, R7) a list the computer could not read
             // is said, not shown as empty.
-            if remote?.serversUnreadable == true {
-                Text("Your computer could not read its list of servers. Look at it on the computer.")
-                    .font(.footnote).foregroundStyle(Palette.warn)
-                    .accessibilityIdentifier("providers.serversUnreadable")
-            }
+            if remote?.serversUnreadable == true { ServersUnreadableNote() }
             // (Settings layout) quieter: keys, ChatGPT sign-in and servers
-            // are reached from here and from each provider's "…".
-            Button { path.append(.addProvider) } label: {
-                Label("Add a provider", systemImage: "plus.circle")
+            // are reached from here and from each provider's "…"; with
+            // several assistants, from the computer's own page.
+            if layout.several {
+                SettingsRow(page: .accounts, title: "Accounts and keys", symbol: "key", value: "")
+            } else {
+                AddProviderButton(path: $path)
             }
-            .accessibilityIdentifier("providers.add")
         } header: { Text("Provider") } footer: {
             Text("The provider is the service that runs the model. Tap one to use it.")
         }
@@ -69,6 +68,69 @@ struct RemoteProvidersSection: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(Text("Manage this provider"))
+        .accessibilityIdentifier("providers.manage." + id)
+    }
+}
+
+struct ServersUnreadableNote: View {
+    var body: some View {
+        Text("Your computer could not read its list of servers. Look at it on the computer.")
+            .font(.footnote).foregroundStyle(Palette.warn)
+            .accessibilityIdentifier("providers.serversUnreadable")
+    }
+}
+
+struct AddProviderButton: View {
+    @Binding var path: [SettingsPage]
+
+    var body: some View {
+        Button { path.append(.addProvider) } label: {
+            Label("Add a provider", systemImage: "plus.circle")
+        }
+        .accessibilityIdentifier("providers.add")
+    }
+}
+
+// MARK: - The computer's accounts (several assistants)
+
+/// Every account, key and server of the computer, each with its page. What an
+/// assistant uses is chosen on that assistant's Provider page.
+struct AccountsSettings: View {
+    @Environment(AppStore.self) private var store
+    @Environment(ProviderDraft.self) private var draft
+    @Binding var path: [SettingsPage]
+
+    var body: some View {
+        let remote = store.remote
+        List {
+            if store.isRemote { RemoteReadingRow() }
+            if !store.isRemote || remote?.loaded == true {
+                ReachNote()
+                Section {
+                    ForEach(store.providers) { row($0.name, $0.detail, id: $0.id) }
+                    ForEach(remote?.servers ?? [], id: \.id) { row($0.name, $0.model, id: "server:" + $0.id) }
+                    if remote?.serversUnreadable == true { ServersUnreadableNote() }
+                    AddProviderButton(path: $path)
+                }
+            }
+        }
+        .navigationTitle("Accounts and keys")
+        .readsRemote(store)
+    }
+
+    private func row(_ name: String, _ detail: String, id: String) -> some View {
+        Button { draft.detailID = id; path.append(.providerDetail) } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).foregroundStyle(Palette.ink)
+                    if !detail.isEmpty { Text(detail).font(.footnote).foregroundStyle(Palette.inkSoft) }
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Palette.inkFaint)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("providers.manage." + id)
     }
 }
@@ -156,6 +218,7 @@ struct RemoteKeyPage: View {
         let replacing = draft.replacing != nil
         let needsModel = id == "opencode" || id == "openai"
         List {
+            ReachNote()
             Section {
                 SecureField("Paste the key", text: $key)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -248,6 +311,7 @@ struct RemoteProviderDetailPage: View {
     /// on the screen changes.
     @State private var opened: AssistantTarget?
     @Environment(AppStore.self) private var store
+    @Environment(\.settingsLayout) private var layout
     @Environment(ProviderDraft.self) private var draft
     @Binding var path: [SettingsPage]
     /// The question: what is removed or signed out, and the assistant it was asked for.
@@ -257,6 +321,7 @@ struct RemoteProviderDetailPage: View {
         let id = draft.detailID ?? ""
         let remote = store.remote
         List {
+            if id == "chatgpt" { ChatGPTReachNote() } else { ReachNote() }
             if id.hasPrefix("server:"), let server = remote?.servers.first(where: { "server:" + $0.id == id }) {
                 serverSections(server)
             } else if id == "chatgpt" {
@@ -265,6 +330,9 @@ struct RemoteProviderDetailPage: View {
                 keyedSections(entry)
             } else {
                 RemoteReadingRow()
+                if remote?.loaded == true {
+                    Section { Text("Your computer no longer has this. Look again.").foregroundStyle(Palette.inkSoft) }
+                }
             }
             if let press = remote?.latestProvider({ kind in
                 if case .remove = kind { return true }
@@ -286,7 +354,7 @@ struct RemoteProviderDetailPage: View {
             Button("Yes", role: .destructive) { if let confirming { store.provider(confirming.ask, for: confirming.target) } }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("If it is the provider in use, your computer switches to another one in the same step.")
+            if let confirming { Text(RemoteMapping.removalConsequence(confirming.ask.kind, reach: layout.reach)) }
         }
     }
 
@@ -352,7 +420,7 @@ struct RemoteProviderDetailPage: View {
                         if !login.selected, let generation = login.generation {
                             Button("Use it") { store.provider(useOrLogout("use", login, generation), for: opened) }
                         }
-                        if let generation = login.generation, let target = store.target {
+                        if !RemoteMapping.mustSwitchBeforeSigningOut(login), let generation = login.generation, let target = store.target {
                             Button(login.route == "official" ? L("Sign out") : L("Sign out on the computer"), role: .destructive) {
                                 confirming = (useOrLogout("logout", login, generation), target)
                             }
@@ -360,6 +428,10 @@ struct RemoteProviderDetailPage: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.subheadline)
+                    if RemoteMapping.mustSwitchBeforeSigningOut(login) {
+                        Text(String(format: L("To sign out, first choose another AI for %@."), store.current?.name ?? ""))
+                            .font(.footnote).foregroundStyle(Palette.inkSoft)
+                    }
                 }
                 .padding(.vertical, 4)
             }
@@ -407,6 +479,7 @@ struct RemoteServerPage: View {
         let checked = form.checkResult(in: presses)
         let vanished = form.vanished(in: servers)
         List {
+            ReachNote()
             if form.invalidated {
                 Section { Text("This page was opened for another chat. Open it again.").foregroundStyle(Palette.inkSoft) }
             } else if vanished {
@@ -414,7 +487,7 @@ struct RemoteServerPage: View {
             }
             Section {
                 TextField("Name", text: $form.name).accessibilityIdentifier("server.name")
-                TextField("Address, for example http://192.168.1.20:8080/v1", text: $form.address)
+                TextField("E.g. http://192.168.1.20:8080/v1", text: $form.address)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     .accessibilityIdentifier("server.address")
                 SecureField(form.isEdit && servers.first(where: { $0.id == draft.replacing })?.keySet == true
@@ -483,6 +556,16 @@ struct RemoteServerPage: View {
 
 // MARK: - Sign in with ChatGPT
 
+/// Whom ChatGPT's account serves, when the computer has several assistants.
+private struct ChatGPTReachNote: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let name = store.current?.name ?? ""
+        ReachNote(words: { RemoteMapping.chatGPTSharing($0, assistant: name) })
+    }
+}
+
 struct RemoteChatGPTPage: View {
     /// (Round 1, R2) the chat the page was opened in: what is typed or
     /// chosen here is asked there or nowhere, and is emptied when the chat
@@ -502,7 +585,9 @@ struct RemoteChatGPTPage: View {
         let phase = SignInPhase.of(remote)
         let attempt: String? = { if case .waiting(let attempt, _) = phase { return attempt } else { return nil } }()
         let url: String? = { if case .waiting(_, let url) = phase { return url } else { return nil } }()
+        let accountSaved = RemoteMapping.hasSavedChatGPTAccount(remote?.chatGPTLogins ?? [])
         List {
+            ChatGPTReachNote()
             Section {
                 Text("Your computer starts the official ChatGPT sign-in. You sign in in the browser, then paste back here the address the browser ends on.")
                     .font(.footnote).foregroundStyle(Palette.inkSoft)
@@ -512,13 +597,17 @@ struct RemoteChatGPTPage: View {
                     Button("Start signing in") { store.provider(ProviderAsk(kind: .signIn(action: "start", attempt: nil, login: nil)), for: opened) }
                         .accessibilityIdentifier("chatgpt.start")
                 }
+            } footer: {
+                if accountSaved {
+                    Text("Sign in with the ChatGPT account already saved on your computer. To use a different one, change it in Briglia on the computer.")
+                }
             }
             if let attempt {
                 Section {
                     if let url, let link = URL(string: url), ["https"].contains(link.scheme?.lowercased() ?? "") {
                         Button("Open the sign-in page") { openURL(link) }.accessibilityIdentifier("chatgpt.open")
                     }
-                    SecureField("Paste the address your browser ended on", text: $pasted)
+                    SecureField("Paste the browser's address here", text: $pasted)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityIdentifier("chatgpt.paste")
                     Button("Finish signing in") {
@@ -537,8 +626,8 @@ struct RemoteChatGPTPage: View {
                     Text("Paste it within about five minutes. The address is sent to your computer only, and not kept on this phone.")
                 }
             }
-            if let press = remote?.latestProvider({ if case .signIn = $0 { return true } else { return false } }) {
-                Section { PressNote(press: press) }
+            if let press = SignInPhase.note(remote) {
+                Section { PressNote(press: press, refusedText: { RemoteMapping.signInFailure(press.ask, code: $0, accountSaved: accountSaved) }) }
             }
         }
         .navigationTitle("ChatGPT")

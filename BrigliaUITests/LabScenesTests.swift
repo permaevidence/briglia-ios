@@ -14,8 +14,7 @@ import XCTest
 /// The scenes, in order:
 /// 1. a text that is not a pairing code is refused in plain words; the
 ///    code of `briglia phone pair` pairs the phone; the computer lists it;
-/// 2. a text is sent and received by the computer (and answered, when the
-///    laboratory's model answers);
+/// 2. a text is sent, received by the computer and answered;
 /// 3. **Remove** on the computer: the chat stays readable, nothing can be
 ///    typed;
 /// 4. paired again with a new code of the same assistant: the chat is
@@ -38,6 +37,8 @@ final class LabScenesTests: XCTestCase {
     /// The requests are numbered through both tests of a run.
     private static var step = 0
     private let app = XCUIApplication()
+    /// This CLI sends the list of its assistants (released ones up to 0.2.86 don't).
+    private let lists = ProcessInfo.processInfo.environment["BRIGLIA_LAB_LIST"] == "1"
 
     /// Asks the script to do something on the computer; gives its answer.
     private func computer(_ word: String, timeout: TimeInterval = 90) throws -> String {
@@ -100,6 +101,7 @@ final class LabScenesTests: XCTestCase {
         XCTAssertTrue(composer.waitForExistence(timeout: 60), "there is no composer")
         composer.tap()
         composer.typeText(text)
+        XCTAssertTrue(element("chat.ai").waitForExistence(timeout: 10), "the AI line is hidden while a message is typed")
         app.buttons["Send"].tap()
         XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 30), "the sent text is not in the chat")
     }
@@ -183,12 +185,21 @@ final class LabScenesTests: XCTestCase {
         app.staticTexts["Status"].firstMatch.tap()
         XCTAssertTrue(element("status.asof").waitForExistence(timeout: 60), "Status does not say when the computer said it")
         XCTAssertFalse(app.buttons["Stop all work…"].exists, "Stop is offered while nothing runs")
-        // (QA-fix round, QF7) the laboratory's computer has never checked for
-        // updates successfully: no "Update…" is offered, and its line is said
-        // in plain words (round 1, R1: "successful", not "checked").
-        XCTAssertTrue(app.staticTexts["No successful update check yet."].waitForExistence(timeout: 15),
-                      "Status does not say in plain words that updates were not checked yet")
-        XCTAssertFalse(app.buttons["Update…"].exists, "Update… is offered while no update is known")
+        // The laboratory's computer never looks for updates by itself (a
+        // development build): the update card says so, offers to look, and
+        // offers no update.
+        let headline = element("status.update.headline")
+        if headline.waitForExistence(timeout: 15) {
+            XCTAssertEqual(headline.label, "No update check yet.")
+            XCTAssertEqual(element("status.update.check").label, "Look for an update")
+            XCTAssertFalse(element("status.update.action").exists, "an update is offered while none is known")
+        } else {
+            // (QA-fix round, QF7) a CLI before 0.2.84 sends its line only.
+            XCTAssertFalse(lists, "Status has no update card although the computer sends its list")
+            XCTAssertTrue(app.staticTexts["No successful update check yet."].exists,
+                          "Status does not say in plain words that updates were not checked yet")
+            XCTAssertFalse(app.buttons["Update…"].exists, "Update… is offered while no update is known")
+        }
         shot("51-live-status")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
@@ -243,17 +254,27 @@ final class LabScenesTests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // (Round 2, RR1; the owner's decision) the assistant's name is the
-        // computer's and read-only on the phone: no Rename is offered and the
+        // computer's: the phone never renames it by itself. A computer that
+        // sends its list of assistants offers Edit. For an older one the
         // page says where to change it. ("Your name" on Advanced is not
         // opened here: by reading.)
         XCTAssertFalse(app.staticTexts["Rename"].exists, "a rename is offered with the real link layer")
-        XCTAssertTrue(element("settings.nameOnComputer").waitForExistence(timeout: 15), "the page does not say where the name is changed")
-        XCTAssertTrue(app.staticTexts["Bree"].firstMatch.exists, "the computer's name is not shown")
-        shot("55-live-name-read-only")
+        let entry = element("settings.assistantName")
+        XCTAssertTrue(entry.waitForExistence(timeout: 15), "the assistant's name is not on the page")
+        XCTAssertTrue(entry.label.contains("Bree"), "the computer's name is not shown")
+        if lists {
+            let edit = expectation(for: NSPredicate(format: "label CONTAINS 'Edit' AND enabled == true"), evaluatedWith: entry)
+            XCTAssertEqual(XCTWaiter().wait(for: [edit], timeout: 30), .completed, "Edit is not offered: \(entry.label)")
+            XCTAssertFalse(element("settings.nameOnComputer").exists, "the page sends the user to the computer although Edit is there")
+        } else {
+            XCTAssertTrue(element("settings.nameOnComputer").waitForExistence(timeout: 15), "the page does not say where the name is changed")
+            XCTAssertFalse(entry.label.contains("Edit"), "Edit is offered by a computer that can't do it")
+        }
+        shot("55-live-name")
         try serverWithAKeyScene()
         app.buttons["Done"].firstMatch.tap()
         XCTAssertTrue(element("composer.text").waitForExistence(timeout: 30), "back from Settings, the chat is not there")
-        scene("2b Settings and Status read from the computer; a switch changed and changed back; Free up memory and Spending done; the assistant's name read-only, said to be changed on the computer")
+        scene("2b Settings and Status read from the computer; a switch changed and changed back; Free up memory and Spending done; the assistant's name " + (lists ? "with Edit" : "read-only, said to be changed on the computer"))
     }
 
     /// (Fourth slice) A server of one's own with a fake key, against the
@@ -480,8 +501,9 @@ final class LabScenesTests: XCTestCase {
         send("Hello from the lab")
         XCTAssertTrue(app.images["Received by your computer"].waitForExistence(timeout: 60), "the computer did not take the text")
         let answered = app.staticTexts["Lab reply."].waitForExistence(timeout: 90)
-        scene(answered ? "2 a text was taken and answered by the assistant" : "2 a text was taken; NO ANSWER from the assistant (model): not verified")
         shot("33-live-chat")
+        XCTAssertTrue(answered, "the assistant did not answer: see assistant.log")
+        scene("2 a text was taken and answered by the assistant")
 
         // 2b. (Third slice) Settings and Status from the real computer.
         try settingsAndStatusScene()
@@ -552,6 +574,8 @@ final class LabScenesTests: XCTestCase {
         let assistants = element("settings.row.assistants")
         XCTAssertTrue(assistants.waitForExistence(timeout: 15), "Settings have no Assistants row")
         assistants.tap()
+        // One scan per computer: another computer can be added while this one is connected.
+        XCTAssertTrue(element("assistants.pair").waitForExistence(timeout: 15), "a connected phone cannot add a computer")
         let forget = element("connection.forget")
         XCTAssertTrue(forget.waitForExistence(timeout: 15))
         forget.tap()

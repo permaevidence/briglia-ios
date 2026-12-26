@@ -207,13 +207,10 @@ final class ProviderSceneTests: XCTestCase {
         let inUse = menu.value as? String ?? ""
         menu.tap()
         shot("p08-en-openrouter-models")
-        let candidates = ["GPT-6 Luna", "GPT-6 Sol", "Kimi K3", "GLM 5.3", "DeepSeek V4.1 Flash"]
-        var chose = false
-        for name in candidates where !inUse.hasPrefix(name) {
-            let item = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
-            if item.waitForExistence(timeout: 2) { item.tap(); chose = true; break }
-        }
-        XCTAssertTrue(chose, "no other OpenRouter model could be chosen (in use: \(inUse))")
+        // The two models the computer offers (`OpenRouterPresets.picker`):
+        // the one that is not in use.
+        let other = inUse.hasSuffix("1214") ? "DeepSeek V4.1 Flash 1017" : "DeepSeek V4.1 Flash 1214"
+        need(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", other)).firstMatch, "\(other) in the model's menu", timeout: 5).tap()
         answered("the model change", title: "Model: ")
         shot("p09-en-openrouter-model-chosen")
         scene("P3 OpenRouter in use and one of its models chosen: the computer's answers on the page")
@@ -228,7 +225,7 @@ final class ProviderSceneTests: XCTestCase {
                        "the computer took a server without its voice-and-images key")
         let own = "Your computer needs its OpenAI key for voice and images before it can use this. Add it on the computer, in briglia menu."
         need(labelled(own), "the app's words for the refusal", timeout: 15)
-        XCTAssertFalse(labelled("This lane needs").exists, "the computer's own sentence is still shown")
+        XCTAssertFalse(labelled("Briglia reads web pages with it").exists, "the computer's own sentence is still shown")
         shot("p10a-en-switch-back-refused-needs-voice-key")
         let given = try computer("add-voice-key")
         XCTAssertTrue(given.contains("voice key set"), "the laboratory did not set the voice key: \(given)")

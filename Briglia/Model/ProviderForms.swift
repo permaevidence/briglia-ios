@@ -181,4 +181,14 @@ enum SignInPhase: Equatable {
         if endings.contains(where: { $0.attempt == started.attempt }) { return .idle }
         return .waiting(attempt: started.attempt, url: started.url)
     }
+
+    /// What the page says came of the newest press. A start that worked has
+    /// signed nobody in yet, and it may still expire: no tick for it, none
+    /// for a cancelled sign-in, and none of an earlier one while one waits.
+    static func note(_ view: RemoteView?) -> RemoteView.Press? {
+        guard let press = view?.latest({ if case .provider(let ask) = $0, case .signIn = ask.kind { return true } else { return false } }) else { return nil }
+        if case .done(let code, _) = press.outcome, case .provider(let ask) = press.ask, case .signIn(let action, _, _) = ask.kind,
+           action == "start" || code == "cancelled" || of(view) != .idle { return nil }
+        return press
+    }
 }

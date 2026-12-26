@@ -123,6 +123,9 @@ struct MessageRow: View {
                 // (Round 1, R10) the computer never saw it.
                 Label("Not sent: too large without a file host", systemImage: "exclamationmark.circle")
                     .foregroundStyle(Palette.stop)
+            case .notUploaded:
+                Label("Not sent: the upload didn't finish", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(Palette.stop)
             case .unknown where !message.canRetry:
                 Label("May not have been delivered", systemImage: "questionmark.circle")
                     .foregroundStyle(Palette.warn)

@@ -77,7 +77,7 @@ final class SliceThreeRemoteTests: XCTestCase {
         XCTAssertEqual(status.working, false)
         XCTAssertEqual(status.memoryUsed, 45)
         XCTAssertEqual(status.memoryLimit, 250)
-        XCTAssertEqual(status.version, "0.2.72")
+        XCTAssertEqual(status.version, "0.2.87")
         XCTAssertEqual(status.route.provider, "openrouter")
         XCTAssertEqual(status.route.basis, "or-1f2e3d")
         let settings = try XCTUnwrap(state.settings)
@@ -318,6 +318,136 @@ final class SliceThreeRemoteTests: XCTestCase {
         XCTAssertTrue(desk.records.contains { $0.id == "waiting" }, "a waiting request was dropped before finished ones")
     }
 
+    /// The answer to a question for the `status` section alone.
+    private static func taskState(id: String, _ activity: String, steps: [String] = []) -> ControlMessage {
+        message(.state, id: id, [
+            .init("v", .integer(1)),
+            .init("sections", .object([.init("status", .object([
+                .init("activity", .string(activity)), .init("steps", .array(steps.map { .string($0) })),
+            ]))])),
+        ])
+    }
+
+    /// A task is on the screen from the first word about it. Only what it
+    /// does is asked, then once a minute in front, and the rest of the
+    /// document stays. Without any answer it isn't called a task for long.
+    func testDeskFollowsATaskUntilItEndsOrNobodyAnswers() {
+        var desk = RemoteDesk()
+        desk.turn(to: ChatScope(assistant: "aa", device: "bb", wipe: 0))
+        desk.asking("document", now: 0)
+        XCTAssertTrue(desk.took(state: Self.defaultState(id: "document"), now: 100))
+
+        desk.took(working: true, now: 200_000)
+        XCTAssertEqual(desk.report.state?.status?.working, true)
+        XCTAssertFalse(desk.wantsState)
+        XCTAssertTrue(desk.shouldAskTask(now: 200_000, inFront: false))
+        desk.askingTask("t1", now: 200_000)
+        XCTAssertFalse(desk.shouldAskTask(now: 202_000, inFront: true), "asked twice")
+        XCTAssertTrue(desk.took(state: Self.taskState(id: "t1", "working", steps: ["Reading"]), now: 202_100))
+        XCTAssertEqual(desk.report.state?.status?.steps, ["Reading"])
+        XCTAssertEqual(desk.report.state?.settings?.assistantName, "Bree", "the rest of the document was dropped")
+
+        XCTAssertFalse(desk.shouldAskTask(now: 262_000, inFront: true))
+        XCTAssertFalse(desk.shouldAskTask(now: 262_100, inFront: false))
+        XCTAssertTrue(desk.shouldAskTask(now: 262_100, inFront: true))
+        desk.askingTask("t2", now: 262_100)
+        desk.expireTask(now: 307_099)
+        XCTAssertEqual(desk.report.state?.status?.working, true)
+        desk.expireTask(now: 307_100)
+        XCTAssertNil(desk.report.state?.status?.working, "a task nobody answers about is still shown")
+        XCTAssertTrue(desk.took(state: Self.taskState(id: "t2", "working"), now: 307_200))
+        XCTAssertEqual(desk.report.state?.status?.working, true)
+
+        desk.took(working: false, now: 310_000)
+        XCTAssertEqual(desk.report.state?.status?.working, false)
+        XCTAssertTrue(desk.wantsState)
+        XCTAssertFalse(desk.shouldAskTask(now: 400_000, inFront: true))
+    }
+
+    /// A computer that says nothing by itself when a task ends (0.2.86): its
+    /// document says that one runs, and that is asked again after a while.
+    func testDeskAsksAboutATaskOfAnOlderComputer() {
+        var desk = RemoteDesk()
+        desk.turn(to: ChatScope(assistant: "aa", device: "bb", wipe: 0))
+        desk.asking("document", now: 0)
+        XCTAssertTrue(desk.took(state: Self.taskState(id: "document", "working"), now: 100))
+        XCTAssertFalse(desk.shouldAskTask(now: 60_000, inFront: true))
+        XCTAssertTrue(desk.shouldAskTask(now: 60_100, inFront: true))
+        desk.askingTask("t1", now: 60_100)
+        XCTAssertTrue(desk.took(state: Self.taskState(id: "t1", "idle"), now: 60_200))
+        XCTAssertEqual(desk.report.state?.status?.working, false)
+    }
+
+    /// A computer is called gone only when two questions that a relay took
+    /// had their time and nothing came back, and not after a word from it.
+    func testDeskCallsOnlyASilentComputerGone() {
+        var desk = RemoteDesk()
+        desk.turn(to: ChatScope(assistant: "aa", device: "bb", wipe: 0))
+        desk.asking("document", now: 0)
+        XCTAssertTrue(desk.took(state: Self.defaultState(id: "document"), now: 100))
+        XCTAssertFalse(desk.shouldAskTask(now: 60_099, inFront: true))
+        XCTAssertFalse(desk.shouldAskTask(now: 60_100, inFront: false), "asked behind")
+        XCTAssertTrue(desk.shouldAskTask(now: 60_100, inFront: true))
+        desk.askingTask("q1", now: 60_100)
+        XCTAssertFalse(desk.shouldAskTask(now: 65_099, inFront: true))
+        XCTAssertTrue(desk.shouldAskTask(now: 65_100, inFront: true), "one lost question was enough")
+        desk.askingTask("q2", now: 65_100)
+        desk.judgeSilence(now: 200_000)
+        XCTAssertFalse(desk.unanswered, "no relay ever took the questions")
+
+        // The first gets through late, the second later still.
+        desk.relayTook(question: "q1", now: 200_000)
+        desk.relayTook(question: "q1", now: 208_000)
+        desk.judgeSilence(now: 220_000)
+        XCTAssertFalse(desk.unanswered, "one question was enough")
+        desk.relayTook(question: "q2", now: 220_000)
+        desk.judgeSilence(now: 224_999)
+        XCTAssertFalse(desk.unanswered, "the second question had no time")
+        desk.judgeSilence(now: 225_000)
+        XCTAssertTrue(desk.report.unanswered)
+        XCTAssertTrue(desk.shouldAskTask(now: 225_000, inFront: true))
+        desk.askingTask("q3", now: 225_000)
+        XCTAssertFalse(desk.shouldAskTask(now: 284_999, inFront: true), "more than one question a minute")
+        XCTAssertTrue(desk.shouldAskTask(now: 285_000, inFront: true))
+
+        // Whatever arrives says that it is there.
+        desk.heard(now: 290_000)
+        XCTAssertFalse(desk.report.unanswered)
+        XCTAssertTrue(desk.wantsState, "what changed meanwhile is not read")
+    }
+
+    /// Something the person sent has the question follow it soon. Another
+    /// connection starts every wait again, and a computer that answered
+    /// nothing through this connection is not called gone.
+    func testDeskWaitsAgainAfterAnotherConnection() {
+        func silent(_ change: (inout RemoteDesk) -> Void) -> Bool {
+            var desk = RemoteDesk()
+            desk.turn(to: ChatScope(assistant: "aa", device: "bb", wipe: 0))
+            desk.asking("document", now: 0)
+            XCTAssertTrue(desk.took(state: Self.defaultState(id: "document"), now: 100))
+            desk.sent(now: 2_000)
+            desk.sent(now: 6_000)
+            XCTAssertFalse(desk.shouldAskTask(now: 6_999, inFront: true))
+            XCTAssertTrue(desk.shouldAskTask(now: 7_000, inFront: true))
+            for (id, at) in [("q1", Int64(7_000)), ("q2", 12_000)] {
+                desk.askingTask(id, now: at)
+                desk.relayTook(question: id, now: at)
+            }
+            change(&desk)
+            desk.judgeSilence(now: 17_000)
+            return desk.unanswered
+        }
+        XCTAssertTrue(silent { _ in })
+        XCTAssertFalse(silent { $0.waitAgain(now: 16_000) })
+        XCTAssertFalse(silent { desk in
+            desk.hostSessionOpened(now: 16_000)
+            for id in ["q3", "q4"] {
+                desk.askingTask(id, now: 1_000)
+                desk.relayTook(question: id, now: 1_000)
+            }
+        })
+    }
+
     // MARK: H1 to H12. The host against the peer
 
     /// S3-H1. Once paired and a session is open, the phone reads the
@@ -379,6 +509,87 @@ final class SliceThreeRemoteTests: XCTestCase {
         await phone.pass(seconds: 2)
         await until("read again, with the new value") { await self.phone.snapshot.remote.state?.settings?.helpers == false }
         XCTAssertEqual(requests(.stateGet).count, 2)
+    }
+
+    /// `status`: a task shows as soon as the computer says that it began,
+    /// with what it does, and is gone as soon as it ended.
+    func testATaskShowsWhenItBeginsAndGoesWhenItEnds() async throws {
+        try await paired()
+        await stateRead()
+        func say(working: Bool, steps: [String]) throws {
+            try world.act { _, assistant, now in
+                var status = assistant.stateSections["status"]!.members!
+                status.removeAll { $0.name == "activity" || $0.name == "steps" }
+                status.append(.init("activity", .string(working ? "working" : "idle")))
+                status.append(.init("steps", .array(steps.map { .string($0) })))
+                assistant.stateSections["status"] = .object(status)
+                try assistant.say(working: working, now: now)
+            }
+        }
+        // The clock stands still: nothing can be asked yet.
+        try say(working: true, steps: ["Reading"])
+        await until("the task shows at once") { await self.phone.snapshot.remote.state?.status?.working == true }
+        XCTAssertEqual(requests(.stateGet).count, 1)
+        await phone.pass(seconds: 2)
+        await until("what it does") { await self.phone.snapshot.remote.state?.status?.steps == ["Reading"] }
+        XCTAssertEqual(requests(.stateGet).count, 2)
+        XCTAssertEqual(requests(.stateGet).last?.value("sections"), .array([.string("status")]))
+        let during = await remote
+        XCTAssertEqual(during.remote.state?.settings?.assistantName, "Bree")
+
+        try say(working: false, steps: [])
+        await until("the task is gone at once") { await self.phone.snapshot.remote.state?.status?.working == false }
+        XCTAssertEqual(requests(.stateGet).count, 2)
+        await phone.pass(seconds: 2)
+        await until("everything is read once more") { self.requests(.stateGet).count == 3 }
+        XCTAssertEqual(requests(.stateGet).last?.value("sections")?.arrayValue?.compactMap(\.stringValue), RemoteState.sections)
+    }
+
+    /// The app stays open and Briglia is switched off: the phone says so
+    /// after a while, and not any more as soon as something arrives.
+    func testAComputerThatNoLongerAnswersIsNotCalledReady() async throws {
+        try await paired()
+        await stateRead()
+        await phone.host.inFront()
+        func small() -> Int { requests(.stateGet).filter { $0.value("sections") == .array([.string("status")]) }.count }
+
+        // A computer that works for long and says nothing is asked, and
+        // answers. (The clock stands still until its answer is here.)
+        for turn in 1...3 {
+            world.act { _, assistant, _ in
+                var status = assistant.stateSections["status"]!.members!
+                status.removeAll { $0.name == "activity" || $0.name == "steps" }
+                status.append(.init("activity", .string("working")))
+                status.append(.init("steps", .array([.string("Step \(turn)")])))
+                assistant.stateSections["status"] = .object(status)
+            }
+            await until("asked \(turn)") {
+                if small() < turn { await self.phone.pass(seconds: 20) }
+                return small() >= turn
+            }
+            await until("answered \(turn)") { await self.phone.snapshot.remote.state?.status?.steps == ["Step \(turn)"] }
+            let gone = await remote.remote.unanswered
+            XCTAssertFalse(gone)
+        }
+
+        world.act { _, assistant, _ in assistant.answerRequests = false }
+        let before = small()
+        await until("no longer called ready") {
+            await self.phone.pass(seconds: 5)
+            return await self.phone.snapshot.remote.unanswered
+        }
+        XCTAssertGreaterThanOrEqual(small(), before + 2)
+        let silent = await remote
+        XCTAssertTrue(silent.reconciled && silent.relaysUp > 0, "it was the connection")
+
+        let documents = requests(.stateGet).count - small()
+        try world.act { _, assistant, now in
+            assistant.answerRequests = true
+            try assistant.stateChanged(now: now)
+        }
+        await until("there again") { await !self.phone.snapshot.remote.unanswered }
+        await phone.pass(seconds: 2)
+        await until("read again") { self.requests(.stateGet).count - small() > documents }
     }
 
     /// S3-H5. A command: the computer gets exactly the table's line, the

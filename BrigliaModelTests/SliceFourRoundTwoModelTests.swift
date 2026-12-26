@@ -46,6 +46,43 @@ final class SliceFourRoundTwoModelTests: XCTestCase {
                        "a finish the computer refused only for its address ended the attempt on the phone")
     }
 
+    /// A tick only once the sign-in worked: not while it waits, not after it
+    /// was cancelled or expired. A failure is always said.
+    func testSignInShowsATickOnlyOnceItWorked() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var view = RemoteView()
+        view.asOf = t0.addingTimeInterval(-10)
+        func after(_ presses: RemoteView.Press...) -> RemoteView.Press.Outcome? {
+            view.presses = presses
+            return SignInPhase.note(view)?.outcome
+        }
+        func finish(_ outcome: RemoteView.Press.Outcome) -> RemoteView.Press { signInPress("finish", attempt: "A", at: t0.addingTimeInterval(5), outcome: outcome) }
+        let start = signInPress("start", attempt: nil, at: t0, outcome: .done(code: "waiting", lines: nil), started: "A")
+        XCTAssertEqual(after(signInPress("start", attempt: nil, at: t0, outcome: .waiting)), .waiting)
+        XCTAssertNil(after(start), "a tick while the sign-in waits")
+        // Worked: at once, when the task is done, or saved without a switch.
+        for code in ["applied", "pending", "saved"] {
+            XCTAssertEqual(after(start, finish(.done(code: code, lines: nil))), .done(code: code, lines: nil), "a sign-in that worked has no tick")
+        }
+        // Failed, also when the address can be pasted again.
+        for code in ["bad_address", "expired", "refused"] {
+            let refused = RemoteView.Press.Outcome.refused(code: code, text: "", lines: [])
+            XCTAssertEqual(after(start, finish(refused)), refused, "a sign-in that failed says nothing")
+        }
+        XCTAssertNil(after(start, signInPress("cancel", attempt: "A", at: t0.addingTimeInterval(5), outcome: .done(code: "cancelled", lines: nil))),
+                     "a tick for a cancelled sign-in")
+        // Another account: the first one's tick does not stand for the second.
+        let second = signInPress("start", attempt: nil, at: t0.addingTimeInterval(9), outcome: .done(code: "waiting", lines: nil), started: "B")
+        XCTAssertNil(after(start, finish(.done(code: "applied", lines: nil)), second), "the first sign-in's tick while the second waits")
+        // Read later, and nothing waits any more: it expired.
+        view.asOf = t0.addingTimeInterval(600)
+        XCTAssertEqual(SignInPhase.of(view), .idle)
+        XCTAssertNil(after(start), "a tick for a sign-in that expired")
+        // One begun on the computer waits: no tick of an earlier one.
+        view.signIn = RemoteState.SignIn(attempt: "C", state: "waiting", mode: "paste", expiresAt: nil, url: nil)
+        XCTAssertNil(after(start, finish(.done(code: "applied", lines: nil))), "an earlier sign-in's tick while another waits")
+    }
+
     /// S4R2-M3 (R3). The page asked to edit a server that is not in the list
     /// it loaded (removed meanwhile, or the list unreadable): the form is that
     /// edit, unavailable, and never a new server.
